@@ -1,0 +1,7 @@
+transaction_id,date,type,category,amount,description
+TX-001,2026-01-01,income,Sales,100000,Sample sales
+TX-002,2026-01-02,expense,Transport,15000,Sample transport
+TX-003,2026-01-03,income,Services,50000,Sample services
+TX-004,2026-01-04,expense,Food,30000,Sample food
+TX-005,2026-01-05,expense,Fees,0,Sample zero fee
+TX-006,2026-01-06,income,Sales,0,Sample zero sales

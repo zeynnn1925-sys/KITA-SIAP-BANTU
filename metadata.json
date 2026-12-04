@@ -1,0 +1,6 @@
+{
+  "name": "KITA SIAP BANTU — Operasional & Field Service CRM",
+  "description": "Sistem operasional internal, kalkulator tarif 13 kategori jasa, dan CRM prediksi repeat order untuk KITA SIAP BANTU (0896 4357 3243).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

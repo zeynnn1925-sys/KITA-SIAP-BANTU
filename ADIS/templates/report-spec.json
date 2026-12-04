@@ -1,0 +1,24 @@
+{
+  "report_name": "ADIS Standard Analytical Report",
+  "sections": [
+    "executive_summary",
+    "scope_and_sources",
+    "data_quality",
+    "methodology_and_formulas",
+    "findings",
+    "visualizations",
+    "validation",
+    "limitations",
+    "recommendations",
+    "reproducibility"
+  ],
+  "required_metadata": [
+    "generated_at_utc",
+    "period",
+    "timezone",
+    "currency",
+    "source_files",
+    "metric_definitions",
+    "validation_status"
+  ]
+}
