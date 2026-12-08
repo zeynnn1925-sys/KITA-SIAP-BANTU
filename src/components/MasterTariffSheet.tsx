@@ -19,14 +19,14 @@ import { ResponsiveDrawer } from './ResponsiveDrawer';
 interface MasterTariffSheetProps {
   tariffs: ServiceTariffCategory[];
   orders?: ServiceOrder[];
-  onUpdateCategory: (updated: ServiceTariffCategory) => void;
+  onUpdateCategory: (updated: ServiceTariffCategory) => Promise<void> | void;
   onCreateCategory?: (input: CreateCategoryInput) => Promise<ServiceTariffCategory>;
   onArchiveCategory?: (
     categoryId: string,
     isActive: boolean,
     deleteIfUnused?: boolean
   ) => Promise<{ deleted: boolean; isActive: boolean }>;
-  onResetDefaults: () => void;
+  onResetDefaults: () => Promise<void> | void;
   onToast?: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
@@ -46,6 +46,13 @@ export function MasterTariffSheet({
     'active'
   );
   const [confirmReset, setConfirmReset] = useState(false);
+  const [draftsById, setDraftsById] = useState<
+    Record<string, ServiceTariffCategory>
+  >({});
+  const [savingById, setSavingById] = useState<Record<string, boolean>>({});
+  const [saveErrorsById, setSaveErrorsById] = useState<Record<string, string>>(
+    {}
+  );
 
   // Add New Service Drawer state
   const [createOpen, setCreateOpen] = useState(false);
@@ -104,17 +111,99 @@ export function MasterTariffSheet({
     setExpandedIds({});
   };
 
+  const updateCategoryDraft = (
+    cat: ServiceTariffCategory,
+    updater: (current: ServiceTariffCategory) => ServiceTariffCategory
+  ) => {
+    setSaveErrorsById((prev) => {
+      if (!prev[cat.id]) return prev;
+      const next = { ...prev };
+      delete next[cat.id];
+      return next;
+    });
+    setDraftsById((prev) => {
+      const current = prev[cat.id] ?? cat;
+      return {
+        ...prev,
+        [cat.id]: updater(current),
+      };
+    });
+  };
+
+  const discardCategoryDraft = (categoryId: string) => {
+    setDraftsById((prev) => {
+      if (!prev[categoryId]) return prev;
+      const next = { ...prev };
+      delete next[categoryId];
+      return next;
+    });
+    setSaveErrorsById((prev) => {
+      if (!prev[categoryId]) return prev;
+      const next = { ...prev };
+      delete next[categoryId];
+      return next;
+    });
+  };
+
+  const handleSaveCategoryDraft = async (categoryId: string) => {
+    const draft = draftsById[categoryId];
+    if (!draft || savingById[categoryId]) return;
+    if (!draft.name.trim()) {
+      setSaveErrorsById((prev) => ({
+        ...prev,
+        [categoryId]: 'Nama lengkap layanan wajib diisi.',
+      }));
+      return;
+    }
+    if (draft.specs.some((s) => !s.label.trim())) {
+      setSaveErrorsById((prev) => ({
+        ...prev,
+        [categoryId]: 'Semua label parameter paket wajib diisi.',
+      }));
+      return;
+    }
+
+    setSavingById((prev) => ({ ...prev, [categoryId]: true }));
+    setSaveErrorsById((prev) => {
+      if (!prev[categoryId]) return prev;
+      const next = { ...prev };
+      delete next[categoryId];
+      return next;
+    });
+    try {
+      await onUpdateCategory(draft);
+      setDraftsById((prev) => {
+        const next = { ...prev };
+        delete next[categoryId];
+        return next;
+      });
+      onToast?.(`Perubahan tarif "${draft.name}" berhasil disimpan.`);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal menyimpan perubahan master tarif.';
+      setSaveErrorsById((prev) => ({ ...prev, [categoryId]: msg }));
+      onToast?.(msg, 'err');
+    } finally {
+      setSavingById((prev) => ({ ...prev, [categoryId]: false }));
+    }
+  };
+
   const handleMetaChange = <K extends keyof ServiceTariffCategory>(
     cat: ServiceTariffCategory,
     field: K,
     value: ServiceTariffCategory[K]
   ) => {
-    onUpdateCategory({ ...cat, [field]: value });
+    updateCategoryDraft(cat, (current) => ({ ...current, [field]: value }));
   };
 
   const handleCycleChange = (cat: ServiceTariffCategory, val: string) => {
     const num = Math.max(1, parseInt(val || '1', 10) || 1);
-    onUpdateCategory({ ...cat, repeatCycleDays: num });
+    updateCategoryDraft(cat, (current) => ({
+      ...current,
+      repeatCycleDays: num,
+    }));
   };
 
   const handleSpecChange = (
@@ -123,14 +212,14 @@ export function MasterTariffSheet({
     field: 'label' | 'basePrice',
     val: string
   ) => {
-    onUpdateCategory({
-      ...cat,
-      specs: cat.specs.map((s) => {
+    updateCategoryDraft(cat, (current) => ({
+      ...current,
+      specs: current.specs.map((s) => {
         if (s.id !== specId) return s;
         if (field === 'label') return { ...s, label: val };
         return { ...s, basePrice: Math.max(0, parseInt(val || '0', 10) || 0) };
       }),
-    });
+    }));
   };
 
   const handleConditionChange = (
@@ -139,57 +228,61 @@ export function MasterTariffSheet({
     field: 'label' | 'extraCost',
     val: string
   ) => {
-    onUpdateCategory({
-      ...cat,
-      conditions: cat.conditions.map((c) => {
+    updateCategoryDraft(cat, (current) => ({
+      ...current,
+      conditions: current.conditions.map((c) => {
         if (c.id !== condId) return c;
         if (field === 'label') return { ...c, label: val };
         return { ...c, extraCost: Math.max(0, parseInt(val || '0', 10) || 0) };
       }),
-    });
+    }));
   };
 
   const handleAddSpec = (cat: ServiceTariffCategory) => {
-    onUpdateCategory({
-      ...cat,
+    updateCategoryDraft(cat, (current) => ({
+      ...current,
       specs: [
-        ...cat.specs,
+        ...current.specs,
         {
-          id: `${cat.id}_spec_${Date.now()}`,
+          id: `${current.id}_spec_${Date.now()}`,
           label: 'Opsi Ukuran / Paket Baru',
           basePrice: 100000,
         },
       ],
-    });
+    }));
   };
 
   const handleRemoveSpec = (cat: ServiceTariffCategory, specId: string) => {
-    if (cat.specs.length <= 1) return;
-    onUpdateCategory({
-      ...cat,
-      specs: cat.specs.filter((s) => s.id !== specId),
+    updateCategoryDraft(cat, (current) => {
+      if (current.specs.length <= 1) return current;
+      return {
+        ...current,
+        specs: current.specs.filter((s) => s.id !== specId),
+      };
     });
   };
 
   const handleAddCondition = (cat: ServiceTariffCategory) => {
-    onUpdateCategory({
-      ...cat,
+    updateCategoryDraft(cat, (current) => ({
+      ...current,
       conditions: [
-        ...cat.conditions,
+        ...current.conditions,
         {
-          id: `${cat.id}_cond_${Date.now()}`,
+          id: `${current.id}_cond_${Date.now()}`,
           label: 'Kondisi Tambahan Baru',
           extraCost: 25000,
         },
       ],
-    });
+    }));
   };
 
   const handleRemoveCondition = (cat: ServiceTariffCategory, condId: string) => {
-    if (cat.conditions.length <= 1) return;
-    onUpdateCategory({
-      ...cat,
-      conditions: cat.conditions.filter((c) => c.id !== condId),
+    updateCategoryDraft(cat, (current) => {
+      if (current.conditions.length <= 1) return current;
+      return {
+        ...current,
+        conditions: current.conditions.filter((c) => c.id !== condId),
+      };
     });
   };
 
@@ -261,7 +354,14 @@ export function MasterTariffSheet({
     deleteIfUnused = false
   ) => {
     if (!onArchiveCategory) {
-      onUpdateCategory({ ...cat, isActive: nextActive });
+      try {
+        await onUpdateCategory({ ...cat, isActive: nextActive });
+      } catch (err) {
+        onToast?.(
+          err instanceof Error ? err.message : 'Gagal mengubah status layanan.',
+          'err'
+        );
+      }
       return;
     }
     try {
@@ -336,8 +436,14 @@ export function MasterTariffSheet({
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  onResetDefaults();
+                onClick={async () => {
+                  try {
+                    await onResetDefaults();
+                    setDraftsById({});
+                    setSaveErrorsById({});
+                  } catch {
+                    // toast shown by parent
+                  }
                   setConfirmReset(false);
                 }}
                 className="memphis-focus-on-dark min-h-[36px] rounded-lg border-2 border-[var(--memphis-yellow)] bg-[var(--memphis-yellow)] px-3 text-xs font-bold text-[var(--memphis-plum)] hover:bg-[var(--memphis-cream)]"
@@ -386,10 +492,20 @@ export function MasterTariffSheet({
           </div>
         ) : (
           <div className="divide-y-[2.5px] divide-[var(--memphis-plum)]">
-            {visibleTariffs.map((cat, idx) => {
+            {visibleTariffs.map((serverCat, idx) => {
+              const cat = draftsById[serverCat.id] ?? serverCat;
+              const isDirty =
+                Boolean(draftsById[serverCat.id]) &&
+                JSON.stringify(draftsById[serverCat.id]) !==
+                  JSON.stringify(serverCat);
+              const isSaving = Boolean(savingById[cat.id]);
+              const saveError = saveErrorsById[cat.id] ?? '';
               const isOpen = !!expandedIds[cat.id];
-              const minPrice = Math.min(...cat.specs.map((s) => s.basePrice));
-              const maxPrice = Math.max(...cat.specs.map((s) => s.basePrice));
+              const specPrices = cat.specs.map((s) => s.basePrice);
+              const minPrice =
+                specPrices.length > 0 ? Math.min(...specPrices) : 0;
+              const maxPrice =
+                specPrices.length > 0 ? Math.max(...specPrices) : 0;
               const usedOrders = orderCountByCat.get(cat.id) ?? 0;
               const stripeTint =
                 cat.isActive === false
@@ -441,6 +557,11 @@ export function MasterTariffSheet({
                       >
                         {cat.name}
                       </span>
+                      {isDirty && (
+                        <span className="rounded-md border-2 border-[var(--memphis-pink)] bg-[var(--memphis-yellow)] px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--memphis-plum)]">
+                          Belum disimpan
+                        </span>
+                      )}
                       {cat.isActive === false && (
                         <span className="rounded-md border-2 border-[var(--memphis-pink)] bg-[var(--memphis-plum)] px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--memphis-yellow)]">
                           Arsip
@@ -479,19 +600,67 @@ export function MasterTariffSheet({
                           min={1}
                           max={730}
                           value={cat.repeatCycleDays}
-                          onChange={(e) => handleCycleChange(cat, e.target.value)}
+                          onChange={(e) => handleCycleChange(serverCat, e.target.value)}
                           className="h-11 w-20 rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-2.5 text-right font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
                         />
                         <span className="font-bold text-[var(--memphis-plum)]">
                           hr
                         </span>
                       </label>
+
+                      {isDirty && (
+                        <button
+                          type="button"
+                          disabled={isSaving}
+                          onClick={() => void handleSaveCategoryDraft(cat.id)}
+                          className="memphis-interactive memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-plum)] px-3.5 text-xs font-bold text-[var(--memphis-yellow)] shadow-[3px_3px_0_0_var(--memphis-pink)] disabled:opacity-50"
+                        >
+                          {isSaving ? 'Menyimpan...' : 'Simpan'}
+                        </button>
+                      )}
                     </div>
                   </div>
 
                   {/* Expanded Inline Metadata + Specs & Conditions */}
                   {isOpen && (
                     <div className="memphis-pattern-dots space-y-4 border-t-[2.5px] border-[var(--memphis-plum)] px-4 py-4 sm:px-6">
+                      {/* Buffered Draft Save Bar */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-[2.5px] border-[var(--memphis-plum)] bg-[var(--memphis-yellow)]/35 px-4 py-3 shadow-[3px_3px_0_0_var(--memphis-plum)]">
+                        <div className="text-xs font-bold text-[var(--memphis-plum)]">
+                          {saveError ? (
+                            <span className="text-[var(--memphis-pink)]">
+                              {saveError}
+                            </span>
+                          ) : isDirty ? (
+                            <span>
+                              Ada perubahan tarif/metadata yang belum disimpan ke server.
+                            </span>
+                          ) : (
+                            <span>
+                              Edit tarif di bawah, lalu tekan Simpan Perubahan untuk mengirim ke server.
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!isDirty || isSaving}
+                            onClick={() => discardCategoryDraft(cat.id)}
+                            className="memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3.5 text-xs font-bold text-[var(--memphis-plum)] shadow-[2px_2px_0_0_var(--memphis-plum)] disabled:opacity-45"
+                          >
+                            Batal
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isDirty || isSaving}
+                            onClick={() => void handleSaveCategoryDraft(cat.id)}
+                            className="memphis-interactive memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-plum)] px-4 text-xs font-bold text-[var(--memphis-yellow)] shadow-[3px_3px_0_0_var(--memphis-pink)] disabled:opacity-45"
+                          >
+                            {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
+                          </button>
+                        </div>
+                      </div>
+
                       {/* Full Editable Service Metadata */}
                       <div className="rounded-2xl border-[2.5px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-4 shadow-[4px_4px_0_0_var(--memphis-plum)]">
                         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b-2 border-[var(--memphis-plum)] pb-3">
@@ -510,7 +679,7 @@ export function MasterTariffSheet({
                                 type="checkbox"
                                 checked={cat.showOnPublic !== false}
                                 onChange={(e) =>
-                                  handleMetaChange(cat, 'showOnPublic', e.target.checked)
+                                  handleMetaChange(serverCat, 'showOnPublic', e.target.checked)
                                 }
                                 className="h-4 w-4 accent-[var(--memphis-plum)]"
                               />
@@ -519,10 +688,10 @@ export function MasterTariffSheet({
 
                             {!cat.isCustom && (
                               <>
-                                {cat.isActive !== false ? (
+                                {serverCat.isActive !== false ? (
                                   <button
                                     type="button"
-                                    onClick={() => handleArchiveToggle(cat, false, false)}
+                                    onClick={() => handleArchiveToggle(serverCat, false, false)}
                                     className="memphis-interactive memphis-focus inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-yellow)] px-3 text-xs font-bold text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-plum)]"
                                   >
                                     <Archive className="h-4 w-4" />
@@ -531,7 +700,7 @@ export function MasterTariffSheet({
                                 ) : (
                                   <button
                                     type="button"
-                                    onClick={() => handleArchiveToggle(cat, true, false)}
+                                    onClick={() => handleArchiveToggle(serverCat, true, false)}
                                     className="memphis-interactive memphis-focus inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-mint)] px-3 text-xs font-bold text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-plum)]"
                                   >
                                     <ArchiveRestore className="h-4 w-4" />
@@ -542,7 +711,7 @@ export function MasterTariffSheet({
                                 {usedOrders === 0 && (
                                   <button
                                     type="button"
-                                    onClick={() => handleArchiveToggle(cat, false, true)}
+                                    onClick={() => handleArchiveToggle(serverCat, false, true)}
                                     className="memphis-interactive memphis-focus-on-dark inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border-2 border-[var(--memphis-pink)] bg-[var(--memphis-plum)] px-3 text-xs font-bold text-[var(--memphis-yellow)] shadow-[3px_3px_0_0_var(--memphis-pink)]"
                                     title="Hapus permanen (hanya tersedia karena belum dipakai di riwayat order)"
                                   >
@@ -564,7 +733,7 @@ export function MasterTariffSheet({
                               type="text"
                               value={cat.name}
                               onChange={(e) =>
-                                handleMetaChange(cat, 'name', e.target.value)
+                                handleMetaChange(serverCat, 'name', e.target.value)
                               }
                               className="h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 text-xs font-semibold text-[var(--memphis-plum)]"
                             />
@@ -578,7 +747,7 @@ export function MasterTariffSheet({
                               type="text"
                               value={cat.shortName}
                               onChange={(e) =>
-                                handleMetaChange(cat, 'shortName', e.target.value)
+                                handleMetaChange(serverCat, 'shortName', e.target.value)
                               }
                               className="h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 text-xs font-semibold text-[var(--memphis-plum)]"
                             />
@@ -601,7 +770,7 @@ export function MasterTariffSheet({
                                     title={opt.label}
                                     aria-label={opt.label}
                                     onClick={() =>
-                                      handleMetaChange(cat, 'iconKey', opt.key)
+                                      handleMetaChange(serverCat, 'iconKey', opt.key)
                                     }
                                     className={`memphis-interactive memphis-focus flex min-h-[44px] items-center justify-center rounded-xl border-2 border-[var(--memphis-plum)] ${
                                       picked
@@ -628,7 +797,7 @@ export function MasterTariffSheet({
                               type="text"
                               value={cat.description}
                               onChange={(e) =>
-                                handleMetaChange(cat, 'description', e.target.value)
+                                handleMetaChange(serverCat, 'description', e.target.value)
                               }
                               placeholder="Jelaskan cakupan kerja layanan ini..."
                               className="h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 text-xs font-medium text-[var(--memphis-plum)]"
@@ -643,7 +812,7 @@ export function MasterTariffSheet({
                               type="text"
                               value={cat.specLabel}
                               onChange={(e) =>
-                                handleMetaChange(cat, 'specLabel', e.target.value)
+                                handleMetaChange(serverCat, 'specLabel', e.target.value)
                               }
                               className="h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 text-xs font-semibold text-[var(--memphis-plum)]"
                             />
@@ -658,7 +827,7 @@ export function MasterTariffSheet({
                               value={cat.conditionLabel}
                               onChange={(e) =>
                                 handleMetaChange(
-                                  cat,
+                                  serverCat,
                                   'conditionLabel',
                                   e.target.value
                                 )
@@ -680,7 +849,7 @@ export function MasterTariffSheet({
                             {!cat.isCustom && (
                               <button
                                 type="button"
-                                onClick={() => handleAddSpec(cat)}
+                                onClick={() => handleAddSpec(serverCat)}
                                 className="memphis-interactive memphis-focus inline-flex min-h-[44px] items-center gap-1 rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 text-xs font-bold text-[var(--memphis-plum)] shadow-[2px_2px_0_0_var(--memphis-plum)]"
                               >
                                 <Plus className="h-3.5 w-3.5" />
@@ -710,7 +879,7 @@ export function MasterTariffSheet({
                                         value={spec.label}
                                         onChange={(e) =>
                                           handleSpecChange(
-                                            cat,
+                                            serverCat,
                                             spec.id,
                                             'label',
                                             e.target.value
@@ -727,7 +896,7 @@ export function MasterTariffSheet({
                                         value={spec.basePrice}
                                         onChange={(e) =>
                                           handleSpecChange(
-                                            cat,
+                                            serverCat,
                                             spec.id,
                                             'basePrice',
                                             e.target.value
@@ -741,7 +910,7 @@ export function MasterTariffSheet({
                                         <button
                                           type="button"
                                           disabled={cat.specs.length <= 1}
-                                          onClick={() => handleRemoveSpec(cat, spec.id)}
+                                          onClick={() => handleRemoveSpec(serverCat, spec.id)}
                                           className="memphis-focus inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border-2 border-[var(--memphis-pink)] bg-[var(--memphis-plum)] text-[var(--memphis-yellow)] disabled:opacity-35"
                                           aria-label="Hapus opsi"
                                         >
@@ -765,7 +934,7 @@ export function MasterTariffSheet({
                             {!cat.isCustom && (
                               <button
                                 type="button"
-                                onClick={() => handleAddCondition(cat)}
+                                onClick={() => handleAddCondition(serverCat)}
                                 className="memphis-interactive memphis-focus inline-flex min-h-[44px] items-center gap-1 rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 text-xs font-bold text-[var(--memphis-plum)] shadow-[2px_2px_0_0_var(--memphis-plum)]"
                               >
                                 <Plus className="h-3.5 w-3.5" />
@@ -795,7 +964,7 @@ export function MasterTariffSheet({
                                         value={cond.label}
                                         onChange={(e) =>
                                           handleConditionChange(
-                                            cat,
+                                            serverCat,
                                             cond.id,
                                             'label',
                                             e.target.value
@@ -812,7 +981,7 @@ export function MasterTariffSheet({
                                         value={cond.extraCost}
                                         onChange={(e) =>
                                           handleConditionChange(
-                                            cat,
+                                            serverCat,
                                             cond.id,
                                             'extraCost',
                                             e.target.value
@@ -827,7 +996,7 @@ export function MasterTariffSheet({
                                           type="button"
                                           disabled={cat.conditions.length <= 1}
                                           onClick={() =>
-                                            handleRemoveCondition(cat, cond.id)
+                                            handleRemoveCondition(serverCat, cond.id)
                                           }
                                           className="memphis-focus inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border-2 border-[var(--memphis-pink)] bg-[var(--memphis-plum)] text-[var(--memphis-yellow)] disabled:opacity-35"
                                           aria-label="Hapus kondisi"

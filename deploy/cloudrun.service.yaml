@@ -1,0 +1,94 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: kita-siap-bantu-ops
+  labels:
+    cloud.googleapis.com/location: asia-southeast2
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        # While rate limiters and SSE broadcast remain process-local, keep maxScale at 1
+        # until Memorystore Redis pub/sub + distributed rate limiting are provisioned.
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/cloudsql-instances: "<GCP_PROJECT_ID>:asia-southeast2:<CLOUD_SQL_INSTANCE>"
+        run.googleapis.com/execution-environment: gen2
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      serviceAccountName: ksb-cloudrun-runtime@<GCP_PROJECT_ID>.iam.gserviceaccount.com
+      containers:
+        - image: asia-southeast2-docker.pkg.dev/<GCP_PROJECT_ID>/ksb-repo/kita-siap-bantu:latest
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: TZ
+              value: "Asia/Jakarta"
+            - name: KSB_TRUST_PROXY
+              value: "1"
+            - name: KSB_ENABLE_PHASE4_MIGRATIONS
+              value: "1"
+            - name: KSB_STORAGE_PROVIDER
+              value: "local"
+            - name: KSB_DATA_DIR
+              value: "/mnt/ksb-data"
+            - name: PUBLIC_BASE_URL
+              value: "https://<PRODUCTION_DOMAIN>"
+            - name: KSB_SHEETS_SPREADSHEET_ID
+              value: "<KEEP_EXISTING_SPREADSHEET_ID>"
+            - name: KSB_SHEETS_TAB_NAME
+              value: "Orders"
+            - name: KSB_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ksb-session-secret
+                  key: latest
+            - name: KSB_BACKUP_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ksb-backup-encryption-key
+                  key: latest
+            - name: KSB_ADMIN_BOOTSTRAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ksb-admin-bootstrap-token
+                  key: latest
+            - name: KSB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ksb-webhook-secret
+                  key: latest
+            - name: GOOGLE_SERVICE_ACCOUNT_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: ksb-google-service-account-json
+                  key: latest
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ksb-cloudsql-database-url
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /api/ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3

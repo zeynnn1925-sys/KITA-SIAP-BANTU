@@ -7,6 +7,7 @@ const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
 export default function App() {
   const {
     authState,
+    requiresBootstrapToken,
     authConnectionError,
     orders,
     tariffs,
@@ -29,6 +30,7 @@ export default function App() {
     updateSettings,
     refreshSheetsMirrorStatus,
     resyncSheetsMirror,
+    retryFailedSheetsMirror,
     clearTestOrders,
     dismissIncomingOrderAlert,
     simulateWebhookLead,
@@ -50,6 +52,7 @@ export default function App() {
     runServerBackup,
     downloadServerBackup,
     importBackupData,
+    importSheetsOrders,
     resetSampleData,
   } = useOpsStore();
 
@@ -57,6 +60,7 @@ export default function App() {
     return (
       <AdminAuthScreen
         authState={authState}
+        requiresBootstrapToken={requiresBootstrapToken}
         authConnectionError={authConnectionError}
         onRetryConnection={retryAuthStatus}
         onSetupPasscode={setupAdminPasscode}
@@ -100,6 +104,7 @@ export default function App() {
         onUpdateSettings={updateSettings}
         onRefreshSheetsMirror={refreshSheetsMirrorStatus}
         onResyncSheetsMirror={resyncSheetsMirror}
+        onRetryFailedSheetsMirror={retryFailedSheetsMirror}
         onClearTestOrders={clearTestOrders}
         onDismissIncomingAlert={dismissIncomingOrderAlert}
         onSimulateWebhookLead={simulateWebhookLead}
@@ -121,6 +126,7 @@ export default function App() {
         onRunServerBackup={runServerBackup}
         onDownloadServerBackup={downloadServerBackup}
         onImportBackupData={importBackupData}
+        onImportSheetsOrders={importSheetsOrders}
         onResetSampleData={resetSampleData}
       />
     </Suspense>

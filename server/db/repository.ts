@@ -1,12 +1,17 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   CANONICAL_LEAD_SOURCES,
   CANONICAL_ORDER_STATUSES,
   normalizeLeadSource,
   type AuditEventRecord,
+  type DpCancellationPolicy,
+  type InvoiceNumberFormat,
   type LeadSource,
   type OrderStatus,
   type PaymentMethod,
   type PaymentStatus,
+  type PublicAvailabilityResponse,
   type PublicServiceCatalogItem,
   type PublicTrackOrderResult,
   type ServiceCategoryId,
@@ -19,22 +24,69 @@ import {
   type TechnicianPortalTask,
 } from '../../src/types.ts';
 import { DEFAULT_MASTER_TARIFFS } from '../../src/utils/defaultCatalog.ts';
-import { normalizePhone, toLocalDateISO } from '../../src/utils/format.ts';
+import { normalizePhone } from '../../src/utils/format.ts';
 import {
   ensureTechTokenForOrder,
+  getActiveTechTokensMap,
   revokeTechTokensForOrder,
   syncTechTokenExpiryForOrderStatus,
 } from '../auth.ts';
 import { enqueueSheetsSync } from '../integrations/googleSheetsMirror.ts';
+import { HttpError } from '../security/logger.ts';
+import { addDaysToDateISO, getJakartaTodayISO } from '../utils/time.ts';
+import { createPreRestoreSnapshot } from './backup.ts';
 import {
   generateRandomTrackingCode,
   getDb,
   seedDatabaseIfEmpty,
 } from './database.ts';
+import {
+  allocateNextInvoiceSequenceTx,
+  executeLedgerMutationInOpenTx,
+  getLedgerNetForOrder,
+  hasTable,
+  listLedgerTransactionsForOrder,
+  runPhase3Reconciliation,
+  syncOrderLedgerDeltaInOpenTx,
+  type LedgerBalanceSummary,
+  type LedgerTransactionRecord,
+  type LedgerTransactionType,
+  type Phase3ReconciliationReport,
+  type RecordLedgerInput,
+} from './phase3LedgerAndInvoice.ts';
 
 const VALID_LEAD_SOURCES = new Set<LeadSource>(CANONICAL_LEAD_SOURCES);
 
 const VALID_ORDER_STATUSES = new Set<OrderStatus>(CANONICAL_ORDER_STATUSES);
+
+const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, Set<OrderStatus>> = {
+  'Baru Masuk': new Set<OrderStatus>(['Baru Masuk', 'Dijadwalkan', 'Dikerjakan', 'Dibatalkan']),
+  Dijadwalkan: new Set<OrderStatus>(['Baru Masuk', 'Dijadwalkan', 'Dikerjakan', 'Selesai', 'Dibatalkan']),
+  Dikerjakan: new Set<OrderStatus>(['Dijadwalkan', 'Dikerjakan', 'Selesai', 'Dibatalkan']),
+  Selesai: new Set<OrderStatus>(['Selesai']),
+  Dibatalkan: new Set<OrderStatus>(['Dibatalkan']),
+};
+
+function assertOrderStatusTransition(fromStatus: OrderStatus, toStatus: OrderStatus): void {
+  const allowed = ALLOWED_ORDER_TRANSITIONS[fromStatus];
+  if (!allowed || !allowed.has(toStatus)) {
+    throw new HttpError(
+      409,
+      `Transisi status order tidak diizinkan: ${fromStatus} -> ${toStatus}.`
+    );
+  }
+}
+
+function isValidCalendarDateISO(dateISO: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateISO)) return false;
+  const [y, m, d] = dateISO.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
 
 const VALID_PAYMENT_STATUSES = new Set<PaymentStatus>([
   'Belum Bayar',
@@ -388,6 +440,137 @@ export function getAllTariffs(): ServiceTariffCategory[] {
 
 const SETTING_PUBLIC_BASE_URL = 'public_base_url';
 const SETTING_EMBED_ALLOWED_ORIGINS = 'embed_allowed_origins';
+const SETTING_BOOKING_MAX_DAYS_AHEAD = 'booking_max_days_ahead';
+const SETTING_CLOSED_WEEKDAYS = 'closed_weekdays';
+const SETTING_HOLIDAY_DATES_ISO = 'holiday_dates_iso';
+const SETTING_MAX_ORDERS_PER_TECH_PER_DAY = 'max_orders_per_tech_per_day';
+const SETTING_ENFORCE_TECH_SPECIALTY_FILTER = 'enforce_tech_specialty_filter';
+const SETTING_DP_CANCELLATION_POLICY = 'dp_cancellation_policy';
+const SETTING_LUNAS_SURVEY_DEDUCTION_IDR = 'lunas_survey_deduction_idr';
+const SETTING_REQUIRE_REFUND_REFERENCE = 'require_refund_reference';
+const SETTING_INVOICE_FORMAT = 'invoice_format';
+const SETTING_AUDIT_RETENTION_DAYS = 'audit_retention_days';
+const SETTING_BACKUP_RETENTION_DAYS = 'backup_retention_days';
+const SETTING_PRE_RESTORE_RETENTION_DAYS = 'pre_restore_retention_days';
+const SETTING_MEDIA_RETENTION_DAYS = 'media_retention_days';
+
+export const DEFAULT_OPERATIONAL_SETTINGS = {
+  bookingMaxDaysAhead: 90,
+  closedWeekdays: [] as number[],
+  holidayDatesISO: [] as string[],
+  maxOrdersPerTechPerDay: 4,
+  enforceTechSpecialtyFilter: true,
+  dpCancellationPolicy: 'refund_or_forfeit' as DpCancellationPolicy,
+  lunasSurveyDeductionIdr: 0,
+  requireRefundReference: true,
+  invoiceFormat: 'KSB-YYMMDD-XXX' as InvoiceNumberFormat,
+  auditRetentionDays: 730,
+  backupRetentionDays: 30,
+  preRestoreRetentionDays: 7,
+  mediaRetentionDays: 365,
+};
+
+const WEEKDAY_NAMES_ID = [
+  'Minggu',
+  'Senin',
+  'Selasa',
+  'Rabu',
+  'Kamis',
+  'Jumat',
+  'Sabtu',
+];
+
+function parseClampedInt(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.round(n);
+  return Math.max(min, Math.min(max, rounded));
+}
+
+function parseBoolSetting(raw: unknown, fallback: boolean): boolean {
+  if (typeof raw === 'boolean') return raw;
+  const str = String(raw ?? '').trim().toLowerCase();
+  if (str === 'true' || str === '1' || str === 'yes') return true;
+  if (str === 'false' || str === '0' || str === 'no') return false;
+  return fallback;
+}
+
+function parseClosedWeekdays(raw: unknown): number[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = raw.split(/[\s,;]+/).filter(Boolean);
+    }
+  }
+  const unique = new Set<number>();
+  for (const item of list) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 0 && n <= 6) {
+      unique.add(n);
+    }
+  }
+  return Array.from(unique).sort((a, b) => a - b);
+}
+
+function parseHolidayDates(raw: unknown): string[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = raw.split(/[\s,;]+/).filter(Boolean);
+    }
+  }
+  const unique = new Set<string>();
+  for (const item of list) {
+    const dateStr = String(item ?? '').trim();
+    if (isValidCalendarDateISO(dateStr)) {
+      unique.add(dateStr);
+    }
+  }
+  return Array.from(unique).sort();
+}
+
+export function getJakartaWeekday(dateISO: string): number {
+  const [y, m, d] = dateISO.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+
+export function isDateClosedByPolicy(
+  dateISO: string,
+  settings: SystemSettings
+): { closed: boolean; reason: string | null } {
+  const holidaySet = new Set(settings.holidayDatesISO ?? []);
+  if (holidaySet.has(dateISO)) {
+    return {
+      closed: true,
+      reason: `Tanggal ${dateISO} ditetapkan sebagai hari libur operasional.`,
+    };
+  }
+  const weekday = getJakartaWeekday(dateISO);
+  const closedWeekdays = settings.closedWeekdays ?? [];
+  if (closedWeekdays.includes(weekday)) {
+    const dayName = WEEKDAY_NAMES_ID[weekday] ?? 'Hari Libur';
+    return {
+      closed: true,
+      reason: `Hari ${dayName} (${dateISO}) ditetapkan sebagai hari tutup operasional rutin.`,
+    };
+  }
+  return { closed: false, reason: null };
+}
 
 export function normalizeEmbedOriginsList(raw: string): string[] {
   const parts = String(raw ?? '')
@@ -415,25 +598,102 @@ export function normalizeEmbedOriginsList(raw: string): string[] {
 
 export function getSystemSettings(): SystemSettings {
   const db = getDb();
-  const baseRow = db
-    .prepare('SELECT value FROM app_settings WHERE key = ?')
-    .get(SETTING_PUBLIC_BASE_URL) as { value: string } | undefined;
-  const embedRow = db
-    .prepare('SELECT value FROM app_settings WHERE key = ?')
-    .get(SETTING_EMBED_ALLOWED_ORIGINS) as { value: string } | undefined;
+  const rows = db
+    .prepare(
+      `SELECT key, value FROM app_settings WHERE key IN (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    )
+    .all(
+      SETTING_PUBLIC_BASE_URL,
+      SETTING_EMBED_ALLOWED_ORIGINS,
+      SETTING_BOOKING_MAX_DAYS_AHEAD,
+      SETTING_CLOSED_WEEKDAYS,
+      SETTING_HOLIDAY_DATES_ISO,
+      SETTING_MAX_ORDERS_PER_TECH_PER_DAY,
+      SETTING_ENFORCE_TECH_SPECIALTY_FILTER,
+      SETTING_DP_CANCELLATION_POLICY,
+      SETTING_LUNAS_SURVEY_DEDUCTION_IDR,
+      SETTING_REQUIRE_REFUND_REFERENCE,
+      SETTING_INVOICE_FORMAT,
+      SETTING_AUDIT_RETENTION_DAYS,
+      SETTING_BACKUP_RETENTION_DAYS,
+      SETTING_PRE_RESTORE_RETENTION_DAYS,
+      SETTING_MEDIA_RETENTION_DAYS
+    ) as { key: string; value: string }[];
 
-  const rawBase =
-    baseRow !== undefined
-      ? baseRow.value
-      : process.env.PUBLIC_BASE_URL?.trim() || '';
-  const rawEmbed =
-    embedRow !== undefined
-      ? embedRow.value
-      : process.env.KSB_EMBED_ALLOWED_ORIGINS?.trim() || '';
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+
+  const rawBase = map.has(SETTING_PUBLIC_BASE_URL)
+    ? map.get(SETTING_PUBLIC_BASE_URL)!
+    : process.env.PUBLIC_BASE_URL?.trim() || '';
+  const rawEmbed = map.has(SETTING_EMBED_ALLOWED_ORIGINS)
+    ? map.get(SETTING_EMBED_ALLOWED_ORIGINS)!
+    : process.env.KSB_EMBED_ALLOWED_ORIGINS?.trim() || '';
+
+  const dpRaw = map.get(SETTING_DP_CANCELLATION_POLICY);
+  const dpCancellationPolicy: DpCancellationPolicy =
+    dpRaw === 'require_refund' ? 'require_refund' : DEFAULT_OPERATIONAL_SETTINGS.dpCancellationPolicy;
+
+  const invRaw = map.get(SETTING_INVOICE_FORMAT);
+  const invoiceFormat: InvoiceNumberFormat =
+    invRaw === 'KSB-YYYYMMDD-XXXX' ? 'KSB-YYYYMMDD-XXXX' : DEFAULT_OPERATIONAL_SETTINGS.invoiceFormat;
 
   return {
     publicBaseUrl: rawBase.trim().replace(/\/+$/, ''),
     embedAllowedOrigins: rawEmbed.trim(),
+    bookingMaxDaysAhead: parseClampedInt(
+      map.get(SETTING_BOOKING_MAX_DAYS_AHEAD),
+      DEFAULT_OPERATIONAL_SETTINGS.bookingMaxDaysAhead,
+      1,
+      365
+    ),
+    closedWeekdays: parseClosedWeekdays(map.get(SETTING_CLOSED_WEEKDAYS)),
+    holidayDatesISO: parseHolidayDates(map.get(SETTING_HOLIDAY_DATES_ISO)),
+    maxOrdersPerTechPerDay: parseClampedInt(
+      map.get(SETTING_MAX_ORDERS_PER_TECH_PER_DAY),
+      DEFAULT_OPERATIONAL_SETTINGS.maxOrdersPerTechPerDay,
+      0,
+      24
+    ),
+    enforceTechSpecialtyFilter: parseBoolSetting(
+      map.get(SETTING_ENFORCE_TECH_SPECIALTY_FILTER),
+      DEFAULT_OPERATIONAL_SETTINGS.enforceTechSpecialtyFilter
+    ),
+    dpCancellationPolicy,
+    lunasSurveyDeductionIdr: parseClampedInt(
+      map.get(SETTING_LUNAS_SURVEY_DEDUCTION_IDR),
+      DEFAULT_OPERATIONAL_SETTINGS.lunasSurveyDeductionIdr,
+      0,
+      1_000_000
+    ),
+    requireRefundReference: parseBoolSetting(
+      map.get(SETTING_REQUIRE_REFUND_REFERENCE),
+      DEFAULT_OPERATIONAL_SETTINGS.requireRefundReference
+    ),
+    invoiceFormat,
+    auditRetentionDays: parseClampedInt(
+      map.get(SETTING_AUDIT_RETENTION_DAYS),
+      DEFAULT_OPERATIONAL_SETTINGS.auditRetentionDays,
+      90,
+      3650
+    ),
+    backupRetentionDays: parseClampedInt(
+      map.get(SETTING_BACKUP_RETENTION_DAYS),
+      DEFAULT_OPERATIONAL_SETTINGS.backupRetentionDays,
+      7,
+      365
+    ),
+    preRestoreRetentionDays: parseClampedInt(
+      map.get(SETTING_PRE_RESTORE_RETENTION_DAYS),
+      DEFAULT_OPERATIONAL_SETTINGS.preRestoreRetentionDays,
+      1,
+      90
+    ),
+    mediaRetentionDays: parseClampedInt(
+      map.get(SETTING_MEDIA_RETENTION_DAYS),
+      DEFAULT_OPERATIONAL_SETTINGS.mediaRetentionDays,
+      30,
+      3650
+    ),
   };
 }
 
@@ -487,6 +747,169 @@ export function updateSystemSettingsTx(
     nextEmbedOrigins = cleaned.join(', ');
   }
 
+  let nextBookingMaxDaysAhead =
+    current.bookingMaxDaysAhead ?? DEFAULT_OPERATIONAL_SETTINGS.bookingMaxDaysAhead;
+  if (input.bookingMaxDaysAhead !== undefined) {
+    const num = Number(input.bookingMaxDaysAhead);
+    if (!Number.isFinite(num) || num < 1 || num > 365) {
+      throw new Error('Batas hari booking ke depan harus antara 1 hingga 365 hari.');
+    }
+    nextBookingMaxDaysAhead = Math.round(num);
+  }
+
+  let nextClosedWeekdays =
+    current.closedWeekdays ?? DEFAULT_OPERATIONAL_SETTINGS.closedWeekdays;
+  if (input.closedWeekdays !== undefined) {
+    if (!Array.isArray(input.closedWeekdays)) {
+      throw new Error('closedWeekdays harus berupa daftar angka hari (0–6).');
+    }
+    for (const d of input.closedWeekdays) {
+      if (!Number.isInteger(Number(d)) || Number(d) < 0 || Number(d) > 6) {
+        throw new Error('Nilai hari tutup harus angka bulat 0 (Minggu) hingga 6 (Sabtu).');
+      }
+    }
+    nextClosedWeekdays = parseClosedWeekdays(input.closedWeekdays);
+    if (nextClosedWeekdays.length >= 7) {
+      throw new Error('Minimal harus ada 1 hari kerja aktif dalam seminggu.');
+    }
+  }
+
+  let nextHolidayDatesISO =
+    current.holidayDatesISO ?? DEFAULT_OPERATIONAL_SETTINGS.holidayDatesISO;
+  if (input.holidayDatesISO !== undefined) {
+    const rawItems = Array.isArray(input.holidayDatesISO)
+      ? input.holidayDatesISO
+      : String(input.holidayDatesISO ?? '')
+          .split(/[\s,;]+/)
+          .filter(Boolean);
+    for (const item of rawItems) {
+      const s = String(item ?? '').trim();
+      if (s && !isValidCalendarDateISO(s)) {
+        throw new Error(`Tanggal libur "${s}" tidak valid. Gunakan format YYYY-MM-DD.`);
+      }
+    }
+    nextHolidayDatesISO = parseHolidayDates(rawItems);
+  }
+
+  let nextMaxOrdersPerTechPerDay =
+    current.maxOrdersPerTechPerDay ?? DEFAULT_OPERATIONAL_SETTINGS.maxOrdersPerTechPerDay;
+  if (input.maxOrdersPerTechPerDay !== undefined) {
+    const num = Number(input.maxOrdersPerTechPerDay);
+    if (!Number.isFinite(num) || num < 0 || num > 24) {
+      throw new Error('Batas order per teknisi per hari harus antara 0 (tanpa batas) hingga 24.');
+    }
+    nextMaxOrdersPerTechPerDay = Math.round(num);
+  }
+
+  const nextEnforceTechSpecialtyFilter =
+    input.enforceTechSpecialtyFilter !== undefined
+      ? Boolean(input.enforceTechSpecialtyFilter)
+      : (current.enforceTechSpecialtyFilter ??
+          DEFAULT_OPERATIONAL_SETTINGS.enforceTechSpecialtyFilter);
+
+  let nextDpCancellationPolicy =
+    current.dpCancellationPolicy ?? DEFAULT_OPERATIONAL_SETTINGS.dpCancellationPolicy;
+  if (input.dpCancellationPolicy !== undefined) {
+    if (
+      input.dpCancellationPolicy !== 'refund_or_forfeit' &&
+      input.dpCancellationPolicy !== 'require_refund'
+    ) {
+      throw new Error('dpCancellationPolicy tidak valid.');
+    }
+    nextDpCancellationPolicy = input.dpCancellationPolicy;
+  }
+
+  let nextLunasSurveyDeductionIdr =
+    current.lunasSurveyDeductionIdr ?? DEFAULT_OPERATIONAL_SETTINGS.lunasSurveyDeductionIdr;
+  if (input.lunasSurveyDeductionIdr !== undefined) {
+    const num = Number(input.lunasSurveyDeductionIdr);
+    if (!Number.isFinite(num) || num < 0 || num > 1_000_000) {
+      throw new Error('Potongan biaya survei/kunjungan refund Lunas harus antara Rp 0 hingga Rp 1.000.000.');
+    }
+    nextLunasSurveyDeductionIdr = Math.round(num);
+  }
+
+  const nextRequireRefundReference =
+    input.requireRefundReference !== undefined
+      ? Boolean(input.requireRefundReference)
+      : (current.requireRefundReference ??
+          DEFAULT_OPERATIONAL_SETTINGS.requireRefundReference);
+
+  let nextInvoiceFormat =
+    current.invoiceFormat ?? DEFAULT_OPERATIONAL_SETTINGS.invoiceFormat;
+  if (input.invoiceFormat !== undefined) {
+    if (
+      input.invoiceFormat !== 'KSB-YYMMDD-XXX' &&
+      input.invoiceFormat !== 'KSB-YYYYMMDD-XXXX'
+    ) {
+      throw new Error('Format nomor invoice tidak valid.');
+    }
+    nextInvoiceFormat = input.invoiceFormat;
+  }
+
+  const nextAuditRetentionDays =
+    input.auditRetentionDays !== undefined
+      ? (() => {
+          const n = Number(input.auditRetentionDays);
+          if (!Number.isFinite(n) || n < 90 || n > 3650) {
+            throw new Error('Retensi audit log harus antara 90 hingga 3650 hari.');
+          }
+          return Math.round(n);
+        })()
+      : (current.auditRetentionDays ?? DEFAULT_OPERATIONAL_SETTINGS.auditRetentionDays);
+
+  const nextBackupRetentionDays =
+    input.backupRetentionDays !== undefined
+      ? (() => {
+          const n = Number(input.backupRetentionDays);
+          if (!Number.isFinite(n) || n < 7 || n > 365) {
+            throw new Error('Retensi backup harian harus antara 7 hingga 365 hari.');
+          }
+          return Math.round(n);
+        })()
+      : (current.backupRetentionDays ?? DEFAULT_OPERATIONAL_SETTINGS.backupRetentionDays);
+
+  const nextPreRestoreRetentionDays =
+    input.preRestoreRetentionDays !== undefined
+      ? (() => {
+          const n = Number(input.preRestoreRetentionDays);
+          if (!Number.isFinite(n) || n < 1 || n > 90) {
+            throw new Error('Retensi pre-restore snapshot harus antara 1 hingga 90 hari.');
+          }
+          return Math.round(n);
+        })()
+      : (current.preRestoreRetentionDays ??
+          DEFAULT_OPERATIONAL_SETTINGS.preRestoreRetentionDays);
+
+  const nextMediaRetentionDays =
+    input.mediaRetentionDays !== undefined
+      ? (() => {
+          const n = Number(input.mediaRetentionDays);
+          if (!Number.isFinite(n) || n < 30 || n > 3650) {
+            throw new Error('Retensi foto/dokumen order harus antara 30 hingga 3650 hari.');
+          }
+          return Math.round(n);
+        })()
+      : (current.mediaRetentionDays ?? DEFAULT_OPERATIONAL_SETTINGS.mediaRetentionDays);
+
+  const nextSettings: SystemSettings = {
+    publicBaseUrl: nextBaseUrl,
+    embedAllowedOrigins: nextEmbedOrigins,
+    bookingMaxDaysAhead: nextBookingMaxDaysAhead,
+    closedWeekdays: nextClosedWeekdays,
+    holidayDatesISO: nextHolidayDatesISO,
+    maxOrdersPerTechPerDay: nextMaxOrdersPerTechPerDay,
+    enforceTechSpecialtyFilter: nextEnforceTechSpecialtyFilter,
+    dpCancellationPolicy: nextDpCancellationPolicy,
+    lunasSurveyDeductionIdr: nextLunasSurveyDeductionIdr,
+    requireRefundReference: nextRequireRefundReference,
+    invoiceFormat: nextInvoiceFormat,
+    auditRetentionDays: nextAuditRetentionDays,
+    backupRetentionDays: nextBackupRetentionDays,
+    preRestoreRetentionDays: nextPreRestoreRetentionDays,
+    mediaRetentionDays: nextMediaRetentionDays,
+  };
+
   db.exec('BEGIN IMMEDIATE');
   try {
     const upsert = db.prepare(
@@ -496,21 +919,31 @@ export function updateSystemSettingsTx(
     );
     upsert.run(SETTING_PUBLIC_BASE_URL, nextBaseUrl, nowISO);
     upsert.run(SETTING_EMBED_ALLOWED_ORIGINS, nextEmbedOrigins, nowISO);
+    upsert.run(SETTING_BOOKING_MAX_DAYS_AHEAD, String(nextBookingMaxDaysAhead), nowISO);
+    upsert.run(SETTING_CLOSED_WEEKDAYS, JSON.stringify(nextClosedWeekdays), nowISO);
+    upsert.run(SETTING_HOLIDAY_DATES_ISO, JSON.stringify(nextHolidayDatesISO), nowISO);
+    upsert.run(SETTING_MAX_ORDERS_PER_TECH_PER_DAY, String(nextMaxOrdersPerTechPerDay), nowISO);
+    upsert.run(SETTING_ENFORCE_TECH_SPECIALTY_FILTER, String(nextEnforceTechSpecialtyFilter), nowISO);
+    upsert.run(SETTING_DP_CANCELLATION_POLICY, nextDpCancellationPolicy, nowISO);
+    upsert.run(SETTING_LUNAS_SURVEY_DEDUCTION_IDR, String(nextLunasSurveyDeductionIdr), nowISO);
+    upsert.run(SETTING_REQUIRE_REFUND_REFERENCE, String(nextRequireRefundReference), nowISO);
+    upsert.run(SETTING_INVOICE_FORMAT, nextInvoiceFormat, nowISO);
+    upsert.run(SETTING_AUDIT_RETENTION_DAYS, String(nextAuditRetentionDays), nowISO);
+    upsert.run(SETTING_BACKUP_RETENTION_DAYS, String(nextBackupRetentionDays), nowISO);
+    upsert.run(SETTING_PRE_RESTORE_RETENTION_DAYS, String(nextPreRestoreRetentionDays), nowISO);
+    upsert.run(SETTING_MEDIA_RETENTION_DAYS, String(nextMediaRetentionDays), nowISO);
 
     db.prepare(
       `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
        VALUES (?, 'system', 'settings', 'UPDATE_SYSTEM_SETTINGS', 'admin', ?, ?)`
     ).run(
       nowISO,
-      `Pengaturan URL publik & keamanan embed diperbarui (${nextBaseUrl || 'belum diisi'}).`,
-      JSON.stringify({ publicBaseUrl: nextBaseUrl, embedAllowedOrigins: nextEmbedOrigins })
+      `Pengaturan sistem & kebijakan operasional diperbarui (horizon=${nextBookingMaxDaysAhead}h, cap=${nextMaxOrdersPerTechPerDay}/teknisi/hari, retensi backup=${nextBackupRetentionDays}h).`,
+      JSON.stringify(nextSettings)
     );
 
     db.exec('COMMIT');
-    return {
-      publicBaseUrl: nextBaseUrl,
-      embedAllowedOrigins: nextEmbedOrigins,
-    };
+    return nextSettings;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -646,7 +1079,7 @@ interface RawOrderRow {
   updated_at: string;
 }
 
-function mapRawOrderRow(r: RawOrderRow, includeTechTokens: boolean): ServiceOrder {
+function mapRawOrderRow(r: RawOrderRow, techPortalToken?: string): ServiceOrder {
   return {
     id: r.id,
     invoiceNumber: r.invoice_number,
@@ -685,10 +1118,7 @@ function mapRawOrderRow(r: RawOrderRow, includeTechTokens: boolean): ServiceOrde
     beforePhotos: safeParsePhotos(r.before_photos_json),
     afterPhotos: safeParsePhotos(r.after_photos_json),
     fieldReportNotes: r.field_report_notes || '',
-    techPortalToken:
-      includeTechTokens && r.technician_id
-        ? ensureTechTokenForOrder(r.id, r.technician_id)
-        : undefined,
+    techPortalToken,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -701,7 +1131,14 @@ export function getAllOrders(options?: { includeTechTokens?: boolean }): Service
     .prepare(`${ORDER_SELECT_SQL} ORDER BY so.date DESC, so.time DESC, so.created_at DESC`)
     .all() as unknown as RawOrderRow[];
 
-  return rows.map((r) => mapRawOrderRow(r, includeTechTokens));
+  // Read-only token lookup: GET operations must never mint or rotate technician tokens
+  const activeTokens = includeTechTokens ? getActiveTechTokensMap() : null;
+  return rows.map((r) =>
+    mapRawOrderRow(
+      r,
+      includeTechTokens && r.technician_id ? activeTokens?.get(r.id) : undefined
+    )
+  );
 }
 
 export function getAuditEvents(limit = 40): AuditEventRecord[] {
@@ -737,7 +1174,14 @@ export function getAuditEvents(limit = 40): AuditEventRecord[] {
 
 function generateNextInvoiceTx(dateISO: string): string {
   const db = getDb();
-  const compact = dateISO.replace(/-/g, '').slice(2);
+  const format =
+    getSystemSettings().invoiceFormat ?? DEFAULT_OPERATIONAL_SETTINGS.invoiceFormat;
+  if (hasTable(db, 'invoice_sequences')) {
+    return allocateNextInvoiceSequenceTx(db, dateISO, format).invoiceNumber;
+  }
+  const fullDigits = dateISO.replace(/-/g, '');
+  const compact = format === 'KSB-YYYYMMDD-XXXX' ? fullDigits : fullDigits.slice(2);
+  const padLen = format === 'KSB-YYYYMMDD-XXXX' ? 4 : 3;
   const prefix = `KSB-${compact}-`;
   const rows = db
     .prepare('SELECT invoice_number FROM service_orders WHERE invoice_number LIKE ?')
@@ -747,12 +1191,13 @@ function generateNextInvoiceTx(dateISO: string): string {
     const seq = parseInt(r.invoice_number.slice(prefix.length), 10);
     if (!Number.isNaN(seq) && seq > maxSeq) maxSeq = seq;
   }
-  return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+  return `${prefix}${String(maxSeq + 1).padStart(padLen, '0')}`;
 }
 
 export function createOrder(
   payload: ServerUpsertOrderInput | ServerPublicOrderInput,
-  source: CreateOrderSource
+  source: CreateOrderSource,
+  options?: { allowTestFlag?: boolean }
 ): UnifiedCreateOrderResult {
   const db = getDb();
   const isAdmin = source === 'admin';
@@ -762,28 +1207,61 @@ export function createOrder(
   const customerName = sanitizeText(payload.customerName, 120);
   const customerPhone = sanitizeText(payload.customerPhone, 32);
   if (customerName.length < 2) {
-    throw new Error('Nama pelanggan minimal 2 karakter.');
+    throw new HttpError(400, 'Nama pelanggan minimal 2 karakter.');
   }
   const normDigits = normalizePhone(customerPhone);
   if (isAdmin ? !customerPhone : normDigits.length < 8 || normDigits.length > 16) {
-    throw new Error('Nomor WhatsApp pelanggan tidak valid (8–16 digit).');
+    throw new HttpError(400, 'Nomor WhatsApp pelanggan tidak valid (8–16 digit).');
   }
   const normPhone = normDigits || customerPhone;
 
   const address = sanitizeText(payload.address, 300);
   const area = sanitizeText(payload.area, 100);
+  const todayWibISO = getJakartaTodayISO();
   const requestedDate = String(payload.date ?? '').trim();
   const date = isAdmin
     ? requestedDate
-    : /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
+    : requestedDate
       ? requestedDate
-      : toLocalDateISO();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    throw new Error('Format tanggal harus YYYY-MM-DD.');
+      : todayWibISO;
+  if (!isValidCalendarDateISO(date)) {
+    throw new HttpError(400, 'Format tanggal harus YYYY-MM-DD yang valid.');
   }
 
   const requestedTime = String(payload.time ?? '').trim();
-  const time = /^\d{2}:\d{2}$/.test(requestedTime) ? requestedTime : '09:00';
+  const time = requestedTime || '09:00';
+  if (!/^\d{2}:\d{2}$/.test(time)) {
+    throw new HttpError(400, 'Format jam harus HH:MM.');
+  }
+
+  const operationalSettings = getSystemSettings();
+
+  if (source === 'public_portal') {
+    if (date < todayWibISO) {
+      throw new HttpError(400, 'Tanggal pemesanan tidak boleh di masa lalu (WIB).');
+    }
+    const maxDaysAhead =
+      operationalSettings.bookingMaxDaysAhead ??
+      DEFAULT_OPERATIONAL_SETTINGS.bookingMaxDaysAhead;
+    const maxHorizonISO = addDaysToDateISO(todayWibISO, maxDaysAhead);
+    if (date > maxHorizonISO) {
+      throw new HttpError(
+        400,
+        `Tanggal pemesanan maksimal ${maxDaysAhead} hari ke depan.`
+      );
+    }
+    const closedCheck = isDateClosedByPolicy(date, operationalSettings);
+    if (closedCheck.closed) {
+      throw new HttpError(
+        400,
+        closedCheck.reason ??
+          `Tanggal ${date} merupakan hari tutup operasional.`
+      );
+    }
+    if (!STANDARD_BOOKING_SLOTS.includes(time)) {
+      throw new HttpError(400, `Slot jam "${time}" tidak tersedia untuk pemesanan online.`);
+    }
+  }
 
   const fallbackLead: LeadSource =
     source === 'webhook' ? 'WhatsApp' : source === 'public_portal' ? 'Website' : 'Lainnya';
@@ -794,17 +1272,19 @@ export function createOrder(
       ? VALID_ORDER_STATUSES.has(adminPayload.status)
         ? adminPayload.status
         : (() => {
-            throw new Error('Status order tidak valid.');
+            throw new HttpError(400, 'Status order tidak valid.');
           })()
       : 'Baru Masuk';
 
   const campaignTag = sanitizeText(payload.campaignTag, 80);
   const externalRef = payload.externalRef ? sanitizeText(payload.externalRef, 120) : null;
-  const idempotencyKey =
+  const rawIdempotencyKey =
     !isAdmin && publicPayload?.idempotencyKey
-      ? sanitizeText(publicPayload.idempotencyKey, 160)
+      ? sanitizeText(publicPayload.idempotencyKey, 120)
       : '';
-  const isTest = Boolean(payload.isTest);
+  const idempotencyKey = rawIdempotencyKey ? `${source}:${rawIdempotencyKey}` : '';
+  // SEC-05: Only admin or explicit admin-simulation calls can create simulated test orders
+  const isTest = isAdmin || options?.allowTestFlag ? Boolean(payload.isTest) : false;
   const nowISO = new Date().toISOString();
 
   let notesText = sanitizeText(payload.notes, 600);
@@ -812,19 +1292,6 @@ export function createOrder(
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (idempotencyKey) {
-      const existingByKey = db
-        .prepare(`${ORDER_SELECT_SQL} WHERE so.idempotency_key = ?`)
-        .get(idempotencyKey) as RawOrderRow | undefined;
-      if (existingByKey) {
-        db.exec('COMMIT');
-        return {
-          order: mapRawOrderRow(existingByKey, isAdmin),
-          duplicate: true,
-        };
-      }
-    }
-
     const rawCategoryHint = sanitizeText(
       payload.categoryId || publicPayload?.jasa || '',
       100
@@ -865,10 +1332,10 @@ export function createOrder(
     }
 
     if (!catRow) {
-      throw new Error('Kategori layanan tidak ditemukan.');
+      throw new HttpError(400, 'Kategori layanan tidak ditemukan.');
     }
     if (!isAdmin && catRow.is_active === 0) {
-      throw new Error('Kategori layanan tidak tersedia atau sedang diarsipkan.');
+      throw new HttpError(400, 'Kategori layanan tidak tersedia atau sedang diarsipkan.');
     }
 
     const specs = db
@@ -884,7 +1351,7 @@ export function createOrder(
       .all(catRow.id) as { id: string; label: string; extra_cost: number }[];
 
     if (specs.length === 0 || conditions.length === 0) {
-      throw new Error('Tarif layanan belum dikonfigurasi.');
+      throw new HttpError(400, 'Tarif layanan belum dikonfigurasi.');
     }
 
     const matchedSpec =
@@ -909,6 +1376,112 @@ export function createOrder(
     ) {
       notesText = notesText ? `Detail: ${detailText} | ${notesText}` : `Detail: ${detailText}`;
       notesText = notesText.slice(0, 600);
+    }
+
+    const customServiceName =
+      catRow.is_custom === 1
+        ? sanitizeText(
+            payload.customServiceName ||
+              (!allCats.some((c) => c.id.toLowerCase() === hintLower)
+                ? rawCategoryHint
+                : ''),
+            140
+          ) || (isAdmin ? undefined : 'Permintaan Layanan Custom')
+        : undefined;
+
+    if (idempotencyKey) {
+      const existingByKey = db
+        .prepare(`${ORDER_SELECT_SQL} WHERE so.idempotency_key = ?`)
+        .get(idempotencyKey) as RawOrderRow | undefined;
+      if (existingByKey) {
+        const samePayload =
+          normalizePhone(existingByKey.customer_phone_snapshot) === normPhone &&
+          existingByKey.date === date &&
+          existingByKey.time === time &&
+          existingByKey.category_id === catRow.id &&
+          existingByKey.spec_id === matchedSpec.id &&
+          existingByKey.condition_id === matchedCond.id &&
+          (existingByKey.custom_service_name ?? null) === (customServiceName ?? null) &&
+          existingByKey.address === address &&
+          existingByKey.notes === notesText;
+
+        if (!samePayload) {
+          throw new HttpError(
+            409,
+            'Idempotency-Key sudah digunakan untuk detail pesanan yang berbeda.'
+          );
+        }
+
+        db.exec('COMMIT');
+        return {
+          order: mapRawOrderRow(existingByKey, undefined),
+          duplicate: true,
+        };
+      }
+    }
+
+    if (source === 'public_portal') {
+      const enforceSpecialty =
+        operationalSettings.enforceTechSpecialtyFilter !== false;
+      const eligibleTechs = getEligibleTechniciansForCategory(
+        db,
+        catRow.id,
+        enforceSpecialty
+      );
+      const eligibleCount = eligibleTechs.length;
+
+      if (eligibleCount <= 0) {
+        throw new HttpError(
+          409,
+          enforceSpecialty && catRow.id !== 'jasa_custom'
+            ? `Belum ada teknisi aktif dengan spesialisasi "${catRow.short_name}" yang tersedia untuk pemesanan online saat ini.`
+            : 'Belum ada teknisi aktif yang tersedia untuk pemesanan online saat ini.'
+        );
+      }
+
+      const dayOrders = db
+        .prepare(
+          `SELECT time, category_id, technician_id
+           FROM service_orders
+           WHERE date = ? AND status != 'Dibatalkan' AND is_test = 0`
+        )
+        .all(date) as {
+        time: string;
+        category_id: string;
+        technician_id: string | null;
+      }[];
+
+      const occupyingOrders = filterOccupyingOrdersForPool(
+        dayOrders,
+        eligibleTechs,
+        catRow.id,
+        enforceSpecialty
+      );
+
+      const maxPerTechPerDay =
+        operationalSettings.maxOrdersPerTechPerDay ??
+        DEFAULT_OPERATIONAL_SETTINGS.maxOrdersPerTechPerDay;
+      if (
+        maxPerTechPerDay > 0 &&
+        occupyingOrders.length >= eligibleCount * maxPerTechPerDay
+      ) {
+        throw new HttpError(
+          409,
+          `Kapasitas harian teknisi pada tanggal ${date} sudah penuh (maksimal ${maxPerTechPerDay} pekerjaan per teknisi per hari). Silakan pilih tanggal lain.`
+        );
+      }
+
+      const hourPrefix = time.slice(0, 2);
+      const bookedCount = occupyingOrders.filter(
+        (o) => String(o.time || '09:00').slice(0, 2) === hourPrefix
+      ).length;
+
+      if (bookedCount >= eligibleCount) {
+        throw new HttpError(
+          409,
+          `Slot jam ${time} pada tanggal ${date} sudah penuh. Silakan pilih jam atau tanggal lain.`
+        );
+      }
     }
 
     // Pricing: strictly server-calculated from Master Jasa for public & webhook; admin may adjust
@@ -958,6 +1531,16 @@ export function createOrder(
           paidAmount: 0,
         };
 
+    if (
+      orderStatus === 'Dibatalkan' &&
+      (payment.paidAmount > 0 || payment.paymentStatus !== 'Belum Bayar')
+    ) {
+      throw new HttpError(
+        409,
+        'Order berstatus Dibatalkan harus memiliki status pembayaran Belum Bayar (Rp 0).'
+      );
+    }
+
     let technicianId: string | null = null;
     let technicianName: string | null = null;
     if (isAdmin && adminPayload?.technicianId?.trim()) {
@@ -969,17 +1552,6 @@ export function createOrder(
         technicianName = techRow.name;
       }
     }
-
-    const customServiceName =
-      catRow.is_custom === 1
-        ? sanitizeText(
-            payload.customServiceName ||
-              (!allCats.some((c) => c.id.toLowerCase() === hintLower)
-                ? rawCategoryHint
-                : ''),
-            140
-          ) || (isAdmin ? undefined : 'Permintaan Layanan Custom')
-        : undefined;
 
     const specLabel = isAdmin
       ? sanitizeText(adminPayload?.specLabel, 140) || matchedSpec.label
@@ -1013,7 +1585,7 @@ export function createOrder(
         customerId
       );
     } else {
-      customerId = `cust-${normPhone}-${Date.now().toString(36)}`;
+      customerId = `cust-${crypto.randomUUID()}`;
       db.prepare(
         `INSERT INTO customers (
           id, name, phone, normalized_phone, latest_address, latest_area, first_lead_source, created_at, updated_at
@@ -1031,7 +1603,7 @@ export function createOrder(
       );
     }
 
-    const orderId = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const orderId = `ord-${crypto.randomUUID()}`;
     const invoiceNumber = generateNextInvoiceTx(date);
     const trackingCode = generateUniqueTrackingCodeTx();
 
@@ -1159,6 +1731,20 @@ export function createOrder(
       })
     );
 
+    if (!isTest && payment.paidAmount > 0 && hasTable(db, 'payment_ledger')) {
+      executeLedgerMutationInOpenTx(db, {
+        orderId,
+        transactionType:
+          payment.paymentStatus === 'DP' ? 'DOWN_PAYMENT' : 'PAYMENT',
+        amount: payment.paidAmount,
+        paymentMethod: payment.paymentMethod,
+        notes: `Pembayaran awal order ${invoiceNumber}`,
+        createdBy: actor,
+        idempotencyKey: `opening:${orderId}`,
+        metadata: { source, invoiceNumber },
+      });
+    }
+
     db.exec('COMMIT');
 
     const techPortalToken = technicianId
@@ -1230,14 +1816,14 @@ export function upsertOrderTx(input: ServerUpsertOrderInput): ServiceOrder {
   const db = getDb();
 
   if (!input.customerName?.trim() || !input.customerPhone?.trim()) {
-    throw new Error('Nama dan nomor WhatsApp pelanggan wajib diisi.');
+    throw new HttpError(400, 'Nama dan nomor WhatsApp pelanggan wajib diisi.');
   }
   const leadSource = normalizeLeadSource(input.leadSource, 'Lainnya');
   if (!VALID_ORDER_STATUSES.has(input.status)) {
-    throw new Error('Status order tidak valid.');
+    throw new HttpError(400, 'Status order tidak valid.');
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
-    throw new Error('Format tanggal harus YYYY-MM-DD.');
+  if (!isValidCalendarDateISO(input.date)) {
+    throw new HttpError(400, 'Format tanggal harus YYYY-MM-DD yang valid.');
   }
 
   const basePrice = Math.max(0, Math.round(Number(input.basePrice) || 0));
@@ -1343,7 +1929,18 @@ export function upsertOrderTx(input: ServerUpsertOrderInput): ServiceOrder {
       | undefined;
 
     if (!existingOrder) {
-      throw new Error('Order yang akan diubah tidak ditemukan.');
+      throw new HttpError(404, 'Order yang akan diubah tidak ditemukan.');
+    }
+
+    assertOrderStatusTransition(existingOrder.status, input.status);
+    if (
+      input.status === 'Dibatalkan' &&
+      (payment.paidAmount > 0 || payment.paymentStatus !== 'Belum Bayar')
+    ) {
+      throw new HttpError(
+        409,
+        'Order berstatus Dibatalkan harus memiliki status pembayaran Belum Bayar (Rp 0).'
+      );
     }
 
     const orderId = existingOrder.id;
@@ -1360,6 +1957,16 @@ export function upsertOrderTx(input: ServerUpsertOrderInput): ServiceOrder {
     const existingAfterPhotos = safeParsePhotos(existingOrder.after_photos_json);
     const existingFieldReportNotes = existingOrder.field_report_notes ?? '';
     const isTest = existingOrder.is_test === 1;
+    const ledgerActive = !isTest && hasTable(db, 'payment_ledger');
+    if (ledgerActive) {
+      const preSummary = getLedgerNetForOrder(db, orderId);
+      if (payment.paidAmount < preSummary.netPaid) {
+        throw new HttpError(
+          409,
+          'Pengurangan nominal pembayaran (refund/reversal/koreksi minus) wajib dicatat melalui transaksi ledger eksplisit (/api/admin/orders/:id/ledger).'
+        );
+      }
+    }
 
     db.prepare(
       `UPDATE service_orders SET
@@ -1411,6 +2018,17 @@ export function upsertOrderTx(input: ServerUpsertOrderInput): ServiceOrder {
       orderId
     );
 
+    if (ledgerActive) {
+      syncOrderLedgerDeltaInOpenTx(db, {
+        orderId,
+        targetPaidAmount: payment.paidAmount,
+        paymentMethod: payment.paymentMethod,
+        actor: 'admin',
+        reason: `Pembaruan pembayaran order ${invoiceNumber}`,
+        metadata: { via: 'upsertOrderTx' },
+      });
+    }
+
     if (input.saveToMasterTariff && catRow.is_custom === 0) {
       db.prepare(
         'UPDATE tariff_specs SET base_price = ? WHERE id = ? AND category_id = ?'
@@ -1461,9 +2079,14 @@ export function upsertOrderTx(input: ServerUpsertOrderInput): ServiceOrder {
     if (prevTechId && prevTechId !== technicianId) {
       revokeTechTokensForOrder(orderId);
     }
-    const techPortalToken = technicianId
-      ? ensureTechTokenForOrder(orderId, technicianId)
-      : undefined;
+    let techPortalToken: string | undefined;
+    if (technicianId) {
+      if (prevTechId !== technicianId) {
+        techPortalToken = ensureTechTokenForOrder(orderId, technicianId);
+      } else {
+        techPortalToken = getActiveTechTokensMap().get(orderId);
+      }
+    }
     if (technicianId && prevStatus !== input.status) {
       syncTechTokenExpiryForOrderStatus(orderId, input.status, nowISO);
     }
@@ -1521,9 +2144,10 @@ export function upsertOrderTx(input: ServerUpsertOrderInput): ServiceOrder {
 }
 
 export function createWebhookOrderTx(
-  input: ServerPublicOrderInput
+  input: ServerPublicOrderInput,
+  options?: { allowTestFlag?: boolean }
 ): UnifiedCreateOrderResult {
-  return createOrder(input, 'webhook');
+  return createOrder(input, 'webhook', options);
 }
 
 export function createPublicOrderTx(
@@ -1535,7 +2159,7 @@ export function createPublicOrderTx(
 
 export function updateOrderStatusTx(orderId: string, status: OrderStatus) {
   if (!VALID_ORDER_STATUSES.has(status)) {
-    throw new Error('Status order tidak valid.');
+    throw new HttpError(400, 'Status order tidak valid.');
   }
   const db = getDb();
   const nowISO = new Date().toISOString();
@@ -1543,13 +2167,42 @@ export function updateOrderStatusTx(orderId: string, status: OrderStatus) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const existing = db
-      .prepare('SELECT id, invoice_number, status, is_test FROM service_orders WHERE id = ?')
+      .prepare(
+        'SELECT id, invoice_number, status, paid_amount, payment_status, is_test FROM service_orders WHERE id = ?'
+      )
       .get(orderId) as
-      | { id: string; invoice_number: string; status: OrderStatus; is_test: number }
+      | {
+          id: string;
+          invoice_number: string;
+          status: OrderStatus;
+          paid_amount: number;
+          payment_status: PaymentStatus;
+          is_test: number;
+        }
       | undefined;
 
     if (!existing) {
-      throw new Error('Order tidak ditemukan.');
+      throw new HttpError(404, 'Order tidak ditemukan.');
+    }
+
+    assertOrderStatusTransition(existing.status, status);
+    if (
+      status === 'Dibatalkan' &&
+      (existing.paid_amount > 0 || existing.payment_status !== 'Belum Bayar')
+    ) {
+      const policy = getSystemSettings();
+      const guidance =
+        existing.payment_status === 'DP'
+          ? policy.dpCancellationPolicy === 'require_refund'
+            ? 'Catat transaksi REFUND via ledger sampai saldo bersih Rp 0 (Belum Bayar) sebelum membatalkan order DP.'
+            : 'Catat transaksi REFUND atau ADJUSTMENT_MINUS (DP hangus) via ledger sampai saldo bersih Rp 0 (Belum Bayar) sebelum membatalkan order DP.'
+          : policy.lunasSurveyDeductionIdr && policy.lunasSurveyDeductionIdr > 0
+            ? `Order berstatus Lunas wajib diproses REFUND via ledger (maksimal dikurangi biaya survei/kunjungan Rp ${policy.lunasSurveyDeductionIdr.toLocaleString('id-ID')}) hingga saldo Rp 0 sebelum dibatalkan.`
+            : 'Order berstatus Lunas wajib diproses REFUND penuh via ledger hingga saldo bersih Rp 0 sebelum dibatalkan.';
+      throw new HttpError(
+        409,
+        `Order dengan pembayaran tercatat tidak dapat dibatalkan; ${guidance}`
+      );
     }
 
     db.prepare(
@@ -1581,7 +2234,8 @@ export function updateOrderPaymentTx(
   orderId: string,
   paymentStatus: PaymentStatus,
   paymentMethod: PaymentMethod,
-  paidAmount?: number
+  paidAmount?: number,
+  actor = 'admin'
 ): { paymentStatus: PaymentStatus; paymentMethod: PaymentMethod; paidAmount: number } {
   const db = getDb();
   const nowISO = new Date().toISOString();
@@ -1590,12 +2244,13 @@ export function updateOrderPaymentTx(
   try {
     const existing = db
       .prepare(
-        'SELECT id, invoice_number, total_price, payment_status, is_test FROM service_orders WHERE id = ?'
+        'SELECT id, invoice_number, status, total_price, payment_status, is_test FROM service_orders WHERE id = ?'
       )
       .get(orderId) as
       | {
           id: string;
           invoice_number: string;
+          status: OrderStatus;
           total_price: number;
           payment_status: PaymentStatus;
           is_test: number;
@@ -1603,7 +2258,13 @@ export function updateOrderPaymentTx(
       | undefined;
 
     if (!existing) {
-      throw new Error('Order tidak ditemukan.');
+      throw new HttpError(404, 'Order tidak ditemukan.');
+    }
+    if (existing.status === 'Dibatalkan') {
+      throw new HttpError(
+        409,
+        'Status pembayaran tidak dapat diubah pada order yang sudah dibatalkan.'
+      );
     }
 
     const normalized = normalizePaymentValues(
@@ -1613,30 +2274,64 @@ export function updateOrderPaymentTx(
       paidAmount
     );
 
-    db.prepare(
-      `UPDATE service_orders
-       SET payment_status = ?, payment_method = ?, paid_amount = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      normalized.paymentStatus,
-      normalized.paymentMethod,
-      normalized.paidAmount,
-      nowISO,
-      orderId
-    );
+    const ledgerActive = existing.is_test === 0 && hasTable(db, 'payment_ledger');
+    if (ledgerActive) {
+      const preSummary = getLedgerNetForOrder(db, orderId);
+      if (normalized.paidAmount < preSummary.netPaid) {
+        throw new HttpError(
+          409,
+          'Pengurangan saldo pembayaran (refund/reversal/koreksi minus) wajib dicatat melalui transaksi ledger eksplisit (/api/admin/orders/:id/ledger) dengan alasan yang jelas.'
+        );
+      }
+      if (normalized.paidAmount === preSummary.netPaid) {
+        db.prepare(
+          `UPDATE service_orders
+           SET payment_status = ?, payment_method = ?, paid_amount = ?, updated_at = ?
+           WHERE id = ?`
+        ).run(
+          normalized.paymentStatus,
+          normalized.paymentMethod,
+          normalized.paidAmount,
+          nowISO,
+          orderId
+        );
+      } else {
+        syncOrderLedgerDeltaInOpenTx(db, {
+          orderId,
+          targetPaidAmount: normalized.paidAmount,
+          paymentMethod: normalized.paymentMethod,
+          actor,
+          reason: `Pembaruan pembayaran ${existing.invoice_number} (${normalized.paymentStatus})`,
+          metadata: { via: 'updateOrderPaymentTx' },
+        });
+      }
+    } else {
+      db.prepare(
+        `UPDATE service_orders
+         SET payment_status = ?, payment_method = ?, paid_amount = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        normalized.paymentStatus,
+        normalized.paymentMethod,
+        normalized.paidAmount,
+        nowISO,
+        orderId
+      );
 
-    db.prepare(
-      `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
-       VALUES (?, 'order', ?, 'UPDATE_PAYMENT', 'admin', ?, ?)`
-    ).run(
-      nowISO,
-      orderId,
-      `Pembayaran ${existing.invoice_number}: ${normalized.paymentStatus} (${normalized.paymentMethod}) · Rp ${normalized.paidAmount.toLocaleString('id-ID')}.`,
-      JSON.stringify({
-        invoiceNumber: existing.invoice_number,
-        ...normalized,
-      })
-    );
+      db.prepare(
+        `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
+         VALUES (?, 'order', ?, 'UPDATE_PAYMENT', ?, ?, ?)`
+      ).run(
+        nowISO,
+        orderId,
+        actor,
+        `Pembayaran ${existing.invoice_number}: ${normalized.paymentStatus} (${normalized.paymentMethod}) · Rp ${normalized.paidAmount.toLocaleString('id-ID')}.`,
+        JSON.stringify({
+          invoiceNumber: existing.invoice_number,
+          ...normalized,
+        })
+      );
+    }
 
     db.exec('COMMIT');
     if (existing.is_test === 0) {
@@ -1670,7 +2365,21 @@ export function deleteOrderTx(orderId: string) {
       | undefined;
 
     if (!existing) {
-      throw new Error('Order tidak ditemukan.');
+      throw new HttpError(404, 'Order tidak ditemukan.');
+    }
+
+    if (hasTable(db, 'payment_ledger')) {
+      const ledgerCount = (
+        db
+          .prepare('SELECT COUNT(*) AS cnt FROM payment_ledger WHERE order_id = ?')
+          .get(orderId) as { cnt: number }
+      ).cnt;
+      if (ledgerCount > 0) {
+        throw new HttpError(
+          409,
+          `Order ${existing.invoice_number} sudah memiliki ${ledgerCount} catatan transaksi append-only di payment_ledger dan tidak boleh dihapus.`
+        );
+      }
     }
 
     db.prepare('DELETE FROM service_orders WHERE id = ?').run(orderId);
@@ -1784,7 +2493,7 @@ export function upsertTechnicianTx(input: ServerUpsertTechnicianInput): Technici
         'UPDATE service_orders SET technician_name_snapshot = ? WHERE technician_id = ?'
       ).run(name, techId);
     } else {
-      techId = `tech-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      techId = `tech-${crypto.randomUUID()}`;
       db.prepare(
         `INSERT INTO technicians (
           id, name, phone, specialty_category_ids_json, is_active, notes, created_at, updated_at
@@ -2305,16 +3014,232 @@ export function resetTariffsToDefaultTx() {
   }
 }
 
+const SUPPORTED_BACKUP_VERSIONS = new Set([1, 2, 3, 4]);
+
+export interface BackupImportPayload {
+  version?: unknown;
+  orders?: unknown;
+  tariffs?: unknown;
+  technicians?: unknown;
+}
+
+export interface ImportBackupOptions {
+  beforeCommitHook?: () => void;
+}
+
+function assertNonNegativeFiniteInt(value: unknown, fieldName: string, rowLabel: string): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`Nilai ${fieldName} tidak valid pada ${rowLabel}.`);
+  }
+  return Math.round(num);
+}
+
+function validateAndNormalizeBackupPayload(raw: BackupImportPayload) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Struktur file backup JSON tidak valid.');
+  }
+
+  const version = raw.version;
+  if (
+    typeof version !== 'number' ||
+    !Number.isInteger(version) ||
+    !SUPPORTED_BACKUP_VERSIONS.has(version)
+  ) {
+    throw new Error(
+      `Versi backup tidak didukung atau tidak ada (${String(version ?? 'kosong')}). Versi didukung: 1–4.`
+    );
+  }
+
+  if (!Array.isArray(raw.orders)) {
+    throw new Error('Data orders pada file backup tidak valid.');
+  }
+
+  let validatedTariffs: ServiceTariffCategory[] | undefined;
+  if (raw.tariffs !== undefined) {
+    if (!Array.isArray(raw.tariffs) || raw.tariffs.length === 0) {
+      throw new Error('Data tariffs pada file backup tidak valid.');
+    }
+    const seenCatIds = new Set<string>();
+    validatedTariffs = raw.tariffs.map((cat, idx) => {
+      if (!cat || typeof cat !== 'object' || Array.isArray(cat)) {
+        throw new Error(`Kategori tarif #${idx + 1} rusak.`);
+      }
+      const c = cat as ServiceTariffCategory;
+      const catId = String(c.id ?? '').trim();
+      const catName = String(c.name ?? '').trim();
+      if (!catId || !catName) {
+        throw new Error(`Kategori tarif #${idx + 1} wajib memiliki id dan name.`);
+      }
+      if (seenCatIds.has(catId)) {
+        throw new Error(`Duplikat id kategori tarif pada backup: ${catId}.`);
+      }
+      seenCatIds.add(catId);
+      return c;
+    });
+  }
+
+  let validatedTechs: Technician[] | undefined;
+  if (raw.technicians !== undefined) {
+    if (!Array.isArray(raw.technicians)) {
+      throw new Error('Data technicians pada file backup tidak valid.');
+    }
+    const seenTechIds = new Set<string>();
+    validatedTechs = raw.technicians.map((tech, idx) => {
+      if (!tech || typeof tech !== 'object' || Array.isArray(tech)) {
+        throw new Error(`Data teknisi #${idx + 1} rusak.`);
+      }
+      const t = tech as Technician;
+      const techId = String(t.id ?? '').trim();
+      const techName = String(t.name ?? '').trim();
+      const techPhone = String(t.phone ?? '').trim();
+      if (!techId || !techName || !techPhone) {
+        throw new Error(`Data teknisi #${idx + 1} wajib memiliki id, name, dan phone.`);
+      }
+      if (seenTechIds.has(techId)) {
+        throw new Error(`Duplikat id teknisi pada backup: ${techId}.`);
+      }
+      seenTechIds.add(techId);
+      return t;
+    });
+  }
+
+  const db = getDb();
+  const existingCatIds = new Set(
+    (db.prepare('SELECT id FROM service_categories').all() as { id: string }[]).map((r) => r.id)
+  );
+  if (validatedTariffs) {
+    for (const c of validatedTariffs) {
+      existingCatIds.add(String(c.id).trim());
+    }
+  }
+
+  const seenOrderIds = new Set<string>();
+  const seenInvoices = new Set<string>();
+  const seenTrackingCodes = new Set<string>();
+  const seenIdempotencyKeys = new Set<string>();
+
+  const validatedOrders: ServiceOrder[] = raw.orders.map((item, idx) => {
+    const label = `order #${idx + 1}`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`Entri ${label} bukan objek valid.`);
+    }
+    const ord = item as ServiceOrder;
+    const id = String(ord.id ?? '').trim();
+    const invoiceNumber = String(ord.invoiceNumber ?? '').trim();
+    const customerName = String(ord.customerName ?? '').trim();
+    const customerPhone = String(ord.customerPhone ?? '').trim();
+    const categoryId = String(ord.categoryId ?? '').trim();
+    const date = String(ord.date ?? '').trim();
+
+    if (!id || !invoiceNumber || !customerName || !customerPhone || !categoryId) {
+      throw new Error(
+        `Field wajib kosong pada ${label} (id, invoiceNumber, customerName, customerPhone, categoryId).`
+      );
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      throw new Error(`Format tanggal tidak valid pada ${label} (${invoiceNumber}).`);
+    }
+    if (!existingCatIds.has(categoryId)) {
+      throw new Error(
+        `Referensi categoryId '${categoryId}' tidak ditemukan untuk ${label} (${invoiceNumber}).`
+      );
+    }
+    if (!VALID_ORDER_STATUSES.has(ord.status)) {
+      throw new Error(`Status order tidak valid pada ${label} (${invoiceNumber}).`);
+    }
+    if (seenOrderIds.has(id)) {
+      throw new Error(`Duplikat order id pada backup: ${id}.`);
+    }
+    if (seenInvoices.has(invoiceNumber)) {
+      throw new Error(`Duplikat nomor invoice pada backup: ${invoiceNumber}.`);
+    }
+    seenOrderIds.add(id);
+    seenInvoices.add(invoiceNumber);
+
+    const trackingCode = ord.trackingCode ? String(ord.trackingCode).trim().toUpperCase() : '';
+    if (trackingCode) {
+      if (!/^[A-Z0-9-]{6,24}$/.test(trackingCode)) {
+        throw new Error(`Format trackingCode tidak valid pada ${label} (${invoiceNumber}).`);
+      }
+      if (seenTrackingCodes.has(trackingCode)) {
+        throw new Error(`Duplikat trackingCode pada backup: ${trackingCode}.`);
+      }
+      seenTrackingCodes.add(trackingCode);
+    }
+
+    const idempotencyKey = ord.idempotencyKey ? String(ord.idempotencyKey).trim() : '';
+    if (idempotencyKey) {
+      if (seenIdempotencyKeys.has(idempotencyKey)) {
+        throw new Error(`Duplikat idempotencyKey pada backup: ${idempotencyKey}.`);
+      }
+      seenIdempotencyKeys.add(idempotencyKey);
+    }
+
+    assertNonNegativeFiniteInt(ord.basePrice ?? 0, 'basePrice', label);
+    assertNonNegativeFiniteInt(ord.conditionCost ?? 0, 'conditionCost', label);
+    assertNonNegativeFiniteInt(ord.discount ?? 0, 'discount', label);
+    if (ord.paidAmount !== undefined) {
+      assertNonNegativeFiniteInt(ord.paidAmount, 'paidAmount', label);
+    }
+
+    return {
+      ...ord,
+      id,
+      invoiceNumber,
+      trackingCode: trackingCode || undefined,
+      idempotencyKey: idempotencyKey || undefined,
+      customerName,
+      customerPhone,
+      categoryId,
+      date,
+    };
+  });
+
+  return {
+    version,
+    orders: validatedOrders,
+    tariffs: validatedTariffs,
+    technicians: validatedTechs,
+  };
+}
+
 export function importBackupTx(
-  orders: ServiceOrder[],
-  tariffs?: ServiceTariffCategory[],
-  technicians?: Technician[]
-): { importedOrders: number } {
+  payloadOrOrders: BackupImportPayload | ServiceOrder[],
+  legacyTariffs?: ServiceTariffCategory[],
+  legacyTechnicians?: Technician[],
+  options?: ImportBackupOptions
+): { importedOrders: number; snapshotFileName: string } {
+  const normalizedInput: BackupImportPayload = Array.isArray(payloadOrOrders)
+    ? {
+        version: undefined,
+        orders: payloadOrOrders,
+        tariffs: legacyTariffs,
+        technicians: legacyTechnicians,
+      }
+    : payloadOrOrders;
+
+  const validated = validateAndNormalizeBackupPayload(normalizedInput);
+  const { orders, tariffs, technicians } = validated;
+
+  // Mandatory atomic SQLite snapshot BEFORE any destructive mutation
+  const snapshot = createPreRestoreSnapshot();
+
   const db = getDb();
   const nowISO = new Date().toISOString();
 
-  if (!Array.isArray(orders)) {
-    throw new Error('Data orders pada file backup tidak valid.');
+  if (hasTable(db, 'payment_ledger')) {
+    const existingLedgerCount = (
+      db.prepare('SELECT COUNT(*) AS cnt FROM payment_ledger').get() as {
+        cnt: number;
+      }
+    ).cnt;
+    if (existingLedgerCount > 0) {
+      throw new HttpError(
+        409,
+        'Restore overwrite JSON ditolak karena tabel payment_ledger append-only sudah memiliki transaksi aktif.'
+      );
+    }
   }
 
   db.exec('BEGIN IMMEDIATE');
@@ -2378,6 +3303,7 @@ export function importBackupTx(
       });
     }
 
+    db.exec('DELETE FROM technician_tokens');
     db.exec('DELETE FROM service_orders');
     db.exec('DELETE FROM customers');
 
@@ -2417,12 +3343,11 @@ export function importBackupTx(
     const updCust = db.prepare(`
       UPDATE customers SET name = ?, phone = ?, latest_address = ?, latest_area = ?, updated_at = ? WHERE id = ?
     `);
-    db.exec('DELETE FROM technician_tokens');
     const insOrd = db.prepare(`
       INSERT INTO service_orders (
         id, invoice_number, tracking_code, customer_id, category_id, date, time,
         customer_name_snapshot, customer_phone_snapshot, address, area,
-        lead_source, campaign_tag, external_ref, is_test, status, status_changed_at, category_name_snapshot,
+        lead_source, campaign_tag, external_ref, idempotency_key, is_test, status, status_changed_at, category_name_snapshot,
         spec_id, spec_label, condition_id, condition_label, custom_service_name,
         technician_id, technician_name_snapshot,
         base_price, condition_cost, discount, total_price,
@@ -2430,10 +3355,14 @@ export function importBackupTx(
         payment_status, payment_method, paid_amount,
         notes, before_photos_json, after_photos_json, field_report_notes,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    for (const ord of orders) {
+    for (let idx = 0; idx < orders.length; idx++) {
+      if (options?.beforeCommitHook && idx === Math.floor(orders.length / 2)) {
+        options.beforeCommitHook();
+      }
+      const ord = orders[idx];
       const normPhone = normalizePhone(ord.customerPhone) || ord.customerPhone;
       const safeLeadSource = normalizeLeadSource(ord.leadSource, 'Lainnya');
       const existingCust = selectCust.get(normPhone) as { id: string } | undefined;
@@ -2449,7 +3378,7 @@ export function importBackupTx(
           customerId
         );
       } else {
-        customerId = `cust-${normPhone}-${Math.random().toString(36).slice(2, 6)}`;
+        customerId = `cust-${crypto.randomUUID()}`;
         insCust.run(
           customerId,
           ord.customerName,
@@ -2476,7 +3405,7 @@ export function importBackupTx(
           : ord.status === 'Selesai'
             ? 'Lunas'
             : 'Belum Bayar';
-      const payment = normalizePaymentValues(
+      const basePayment = normalizePaymentValues(
         total,
         fallbackPayStatus,
         ord.paymentMethod,
@@ -2485,11 +3414,16 @@ export function importBackupTx(
 
       const validTechId =
         ord.technicianId && techSet.has(ord.technicianId) ? ord.technicianId : null;
-      const ordStatus = VALID_ORDER_STATUSES.has(ord.status) ? ord.status : 'Baru Masuk';
-      const trackingCode =
-        ord.trackingCode && /^[A-Z0-9-]{6,20}$/.test(ord.trackingCode.trim())
-          ? ord.trackingCode.trim().toUpperCase()
-          : generateUniqueTrackingCodeTx();
+      const ordStatus = ord.status;
+      const payment =
+        ordStatus === 'Dibatalkan'
+          ? {
+              paymentStatus: 'Belum Bayar' as PaymentStatus,
+              paymentMethod: basePayment.paymentMethod,
+              paidAmount: 0,
+            }
+          : basePayment;
+      const trackingCode = ord.trackingCode || generateUniqueTrackingCodeTx();
 
       insOrd.run(
         ord.id,
@@ -2506,14 +3440,15 @@ export function importBackupTx(
         safeLeadSource,
         ord.campaignTag ?? '',
         ord.externalRef ?? null,
+        ord.idempotencyKey ?? null,
         ord.isTest ? 1 : 0,
         ordStatus,
         ord.updatedAt || nowISO,
-        ord.categoryName,
-        ord.specId,
-        ord.specLabel,
-        ord.conditionId,
-        ord.conditionLabel,
+        ord.categoryName || ord.categoryId,
+        ord.specId || `${ord.categoryId}_std`,
+        ord.specLabel || 'Standar',
+        ord.conditionId || `${ord.categoryId}_normal`,
+        ord.conditionLabel || 'Normal',
         ord.customServiceName ?? null,
         validTechId,
         ord.technicianName ?? null,
@@ -2533,6 +3468,23 @@ export function importBackupTx(
         ord.createdAt || nowISO,
         ord.updatedAt || nowISO
       );
+
+      if (!ord.isTest && payment.paidAmount > 0 && hasTable(db, 'payment_ledger')) {
+        executeLedgerMutationInOpenTx(db, {
+          orderId: ord.id,
+          transactionType: payment.paymentStatus === 'DP' ? 'DOWN_PAYMENT' : 'PAYMENT',
+          amount: payment.paidAmount,
+          paymentMethod: payment.paymentMethod,
+          notes: `Saldo pembukaan restore JSON (${ord.invoiceNumber})`,
+          createdBy: 'backup_restore',
+          idempotencyKey: `restore:${ord.id}`,
+          metadata: { source: 'backup_import' },
+        });
+      }
+    }
+
+    if (options?.beforeCommitHook && orders.length === 0) {
+      options.beforeCommitHook();
     }
 
     db.prepare(
@@ -2540,13 +3492,340 @@ export function importBackupTx(
        VALUES (?, 'system', 'backup_restore', 'IMPORT_JSON_BACKUP', 'admin', ?, ?)`
     ).run(
       nowISO,
-      `Restore JSON backup berhasil: ${orders.length} order dimuat ke SQLite.`,
-      JSON.stringify({ importedOrders: orders.length })
+      `Restore JSON backup v${validated.version} berhasil: ${orders.length} order dimuat ke SQLite (snapshot: ${snapshot.fileName}).`,
+      JSON.stringify({
+        importedOrders: orders.length,
+        version: validated.version,
+        snapshotFileName: snapshot.fileName,
+      })
     );
 
     db.exec('COMMIT');
     enqueueSheetsSync('full_resync', null, { action: 'backup_import' });
-    return { importedOrders: orders.length };
+    return { importedOrders: orders.length, snapshotFileName: snapshot.fileName };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function importOrdersFromSheetsMergeTx(
+  incomingOrders: unknown
+): { insertedCount: number; updatedCount: number; skippedCount: number } {
+  if (!Array.isArray(incomingOrders) || incomingOrders.length === 0) {
+    throw new Error('Tidak ada baris order valid untuk digabungkan dari Google Sheets.');
+  }
+
+  const db = getDb();
+  const nowISO = new Date().toISOString();
+
+  const categoryRows = db
+    .prepare('SELECT id, name FROM service_categories')
+    .all() as { id: string; name: string }[];
+  const categoryMap = new Map(categoryRows.map((r) => [r.id, r.name]));
+  const fallbackCategoryId = categoryMap.has('jasa_custom')
+    ? 'jasa_custom'
+    : categoryRows[0]?.id;
+  if (!fallbackCategoryId) {
+    throw new Error('Master kategori layanan kosong.');
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    const findExistingOrder = db.prepare(`
+      SELECT id, invoice_number, tracking_code, customer_id, category_id,
+             idempotency_key, operational_cost, technician_fee,
+             technician_id, technician_name_snapshot,
+             before_photos_json, after_photos_json, field_report_notes,
+             status, status_changed_at, is_test
+      FROM service_orders
+      WHERE id = ? OR invoice_number = ?
+      LIMIT 1
+    `);
+
+    const selectCust = db.prepare('SELECT id FROM customers WHERE normalized_phone = ?');
+    const insCust = db.prepare(`
+      INSERT INTO customers (
+        id, name, phone, normalized_phone, latest_address, latest_area, first_lead_source, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const updCust = db.prepare(`
+      UPDATE customers
+      SET name = ?, phone = ?,
+          latest_address = CASE WHEN ? != '' THEN ? ELSE latest_address END,
+          latest_area = CASE WHEN ? != '' THEN ? ELSE latest_area END,
+          updated_at = ?
+      WHERE id = ?
+    `);
+
+    for (const raw of incomingOrders) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        skippedCount += 1;
+        continue;
+      }
+      const ord = raw as Partial<ServiceOrder>;
+      const customerName = sanitizeText(ord.customerName, 120);
+      const customerPhone = sanitizeText(ord.customerPhone, 32);
+      const normPhone = normalizePhone(customerPhone);
+      if (!customerName || !normPhone) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const safeDate =
+        typeof ord.date === 'string' && isValidCalendarDateISO(ord.date.trim())
+          ? ord.date.trim()
+          : getJakartaTodayISO();
+      const safeTime =
+        typeof ord.time === 'string' && /^\d{2}:\d{2}$/.test(ord.time.trim())
+          ? ord.time.trim()
+          : '09:00';
+      const safeLeadSource = normalizeLeadSource(ord.leadSource, 'Lainnya');
+      const safeStatus: OrderStatus =
+        ord.status && VALID_ORDER_STATUSES.has(ord.status) ? ord.status : 'Baru Masuk';
+
+      const requestedCatId = sanitizeText(ord.categoryId, 80);
+      const resolvedCatId = categoryMap.has(requestedCatId)
+        ? requestedCatId
+        : fallbackCategoryId;
+      const resolvedCatName = categoryMap.get(resolvedCatId) ?? sanitizeText(ord.categoryName, 120) ?? 'Layanan';
+
+      const existingCust = selectCust.get(normPhone) as { id: string } | undefined;
+      let customerId: string;
+      const cleanAddress = sanitizeText(ord.address, 260);
+      const cleanArea = sanitizeText(ord.area, 100);
+      if (existingCust) {
+        customerId = existingCust.id;
+        updCust.run(
+          customerName,
+          customerPhone,
+          cleanAddress,
+          cleanAddress,
+          cleanArea,
+          cleanArea,
+          nowISO,
+          customerId
+        );
+      } else {
+        customerId = `cust-${crypto.randomUUID()}`;
+        insCust.run(
+          customerId,
+          customerName,
+          customerPhone,
+          normPhone,
+          cleanAddress,
+          cleanArea,
+          safeLeadSource,
+          nowISO,
+          nowISO
+        );
+      }
+
+      const rawId = sanitizeText(ord.id, 120);
+      const rawInvoice = sanitizeText(ord.invoiceNumber, 64);
+
+      const existingOrder = findExistingOrder.get(rawId, rawInvoice) as
+        | {
+            id: string;
+            invoice_number: string;
+            tracking_code: string | null;
+            customer_id: string;
+            category_id: string;
+            idempotency_key: string | null;
+            operational_cost: number;
+            technician_fee: number;
+            technician_id: string | null;
+            technician_name_snapshot: string | null;
+            before_photos_json: string;
+            after_photos_json: string;
+            field_report_notes: string;
+            status: OrderStatus;
+            status_changed_at: string | null;
+            is_test: number;
+          }
+        | undefined;
+
+      const basePrice = Math.max(0, Math.round(Number(ord.basePrice) || 0));
+      const conditionCost = Math.max(0, Math.round(Number(ord.conditionCost) || 0));
+      const discount = Math.max(0, Math.round(Number(ord.discount) || 0));
+      const totalPrice = Math.max(0, basePrice + conditionCost - discount);
+
+      const payment = normalizePaymentValues(
+        totalPrice,
+        ord.paymentStatus,
+        ord.paymentMethod,
+        ord.paidAmount
+      );
+
+      if (existingOrder) {
+        const opCost =
+          Number(ord.operationalCost) > 0
+            ? Math.round(Number(ord.operationalCost))
+            : existingOrder.operational_cost;
+        const techFee =
+          Number(ord.technicianFee) > 0
+            ? Math.round(Number(ord.technicianFee))
+            : existingOrder.technician_fee;
+        const resolvedStatus = ALLOWED_ORDER_TRANSITIONS[existingOrder.status]?.has(safeStatus)
+          ? safeStatus
+          : existingOrder.status;
+        const finalPayment =
+          resolvedStatus === 'Dibatalkan'
+            ? {
+                paymentStatus: 'Belum Bayar' as PaymentStatus,
+                paymentMethod: payment.paymentMethod,
+                paidAmount: 0,
+              }
+            : payment;
+        const statusChangedAt =
+          existingOrder.status === resolvedStatus
+            ? existingOrder.status_changed_at || nowISO
+            : nowISO;
+
+        // Non-destructive update: preserves tracking_code, idempotency_key, photos, field reports, and technician assignments/tokens
+        db.prepare(
+          `UPDATE service_orders SET
+             customer_id = ?, category_id = ?, date = ?, time = ?,
+             customer_name_snapshot = ?, customer_phone_snapshot = ?,
+             address = CASE WHEN ? != '' THEN ? ELSE address END,
+             area = CASE WHEN ? != '' THEN ? ELSE area END,
+             lead_source = ?, campaign_tag = ?, status = ?, status_changed_at = ?,
+             category_name_snapshot = ?, spec_id = ?, spec_label = ?,
+             condition_id = ?, condition_label = ?, custom_service_name = ?,
+             base_price = ?, condition_cost = ?, discount = ?, total_price = ?,
+             operational_cost = ?, technician_fee = ?,
+             payment_status = ?, payment_method = ?, paid_amount = ?,
+             notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+             updated_at = ?
+           WHERE id = ?`
+        ).run(
+          customerId,
+          resolvedCatId,
+          safeDate,
+          safeTime,
+          customerName,
+          customerPhone,
+          cleanAddress,
+          cleanAddress,
+          cleanArea,
+          cleanArea,
+          safeLeadSource,
+          sanitizeText(ord.campaignTag, 100),
+          resolvedStatus,
+          statusChangedAt,
+          resolvedCatName,
+          sanitizeText(ord.specId, 80) || `${resolvedCatId}_std`,
+          sanitizeText(ord.specLabel, 140) || 'Standar',
+          sanitizeText(ord.conditionId, 80) || `${resolvedCatId}_normal`,
+          sanitizeText(ord.conditionLabel, 140) || 'Normal',
+          resolvedCatId === 'jasa_custom' ? sanitizeText(ord.customServiceName, 140) || null : null,
+          basePrice,
+          conditionCost,
+          discount,
+          totalPrice,
+          opCost,
+          techFee,
+          finalPayment.paymentStatus,
+          finalPayment.paymentMethod,
+          finalPayment.paidAmount,
+          sanitizeText(ord.notes, 500),
+          sanitizeText(ord.notes, 500),
+          nowISO,
+          existingOrder.id
+        );
+        updatedCount += 1;
+      } else {
+        const orderId = `ord-${crypto.randomUUID()}`;
+        const invoiceNumber =
+          rawInvoice && !db.prepare('SELECT 1 FROM service_orders WHERE invoice_number = ?').get(rawInvoice)
+            ? rawInvoice
+            : generateNextInvoiceTx(safeDate);
+        const requestedTrk = sanitizeText(ord.trackingCode, 24).toUpperCase();
+        const trackingCode =
+          requestedTrk &&
+          /^[A-Z0-9-]{6,24}$/.test(requestedTrk) &&
+          !db.prepare('SELECT 1 FROM service_orders WHERE tracking_code = ?').get(requestedTrk)
+            ? requestedTrk
+            : generateUniqueTrackingCodeTx();
+
+        const insertPayment =
+          safeStatus === 'Dibatalkan'
+            ? {
+                paymentStatus: 'Belum Bayar' as PaymentStatus,
+                paymentMethod: payment.paymentMethod,
+                paidAmount: 0,
+              }
+            : payment;
+
+        db.prepare(
+          `INSERT INTO service_orders (
+            id, invoice_number, tracking_code, customer_id, category_id, date, time,
+            customer_name_snapshot, customer_phone_snapshot, address, area,
+            lead_source, campaign_tag, external_ref, idempotency_key, is_test,
+            status, status_changed_at, category_name_snapshot,
+            spec_id, spec_label, condition_id, condition_label, custom_service_name,
+            technician_id, technician_name_snapshot,
+            base_price, condition_cost, discount, total_price,
+            operational_cost, technician_fee,
+            payment_status, payment_method, paid_amount,
+            notes, before_photos_json, after_photos_json, field_report_notes,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '', ?, ?)`
+        ).run(
+          orderId,
+          invoiceNumber,
+          trackingCode,
+          customerId,
+          resolvedCatId,
+          safeDate,
+          safeTime,
+          customerName,
+          customerPhone,
+          cleanAddress,
+          cleanArea,
+          safeLeadSource,
+          sanitizeText(ord.campaignTag, 100),
+          ord.externalRef ? sanitizeText(ord.externalRef, 120) : null,
+          safeStatus,
+          nowISO,
+          resolvedCatName,
+          sanitizeText(ord.specId, 80) || `${resolvedCatId}_std`,
+          sanitizeText(ord.specLabel, 140) || 'Standar',
+          sanitizeText(ord.conditionId, 80) || `${resolvedCatId}_normal`,
+          sanitizeText(ord.conditionLabel, 140) || 'Normal',
+          resolvedCatId === 'jasa_custom' ? sanitizeText(ord.customServiceName, 140) || null : null,
+          basePrice,
+          conditionCost,
+          discount,
+          totalPrice,
+          Math.max(0, Math.round(Number(ord.operationalCost) || 0)),
+          Math.max(0, Math.round(Number(ord.technicianFee) || 0)),
+          insertPayment.paymentStatus,
+          insertPayment.paymentMethod,
+          insertPayment.paidAmount,
+          sanitizeText(ord.notes, 500),
+          ord.createdAt || nowISO,
+          nowISO
+        );
+        insertedCount += 1;
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
+       VALUES (?, 'system', 'sheets_merge_import', 'IMPORT_SHEETS_MERGE', 'admin', ?, ?)`
+    ).run(
+      nowISO,
+      `Impor merge Google Sheets: ${insertedCount} order baru, ${updatedCount} diperbarui, ${skippedCount} dilewati (data eksisting tetap utuh).`,
+      JSON.stringify({ insertedCount, updatedCount, skippedCount })
+    );
+
+    db.exec('COMMIT');
+    return { insertedCount, updatedCount, skippedCount };
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -2569,40 +3848,141 @@ const STANDARD_BOOKING_SLOTS = [
   '16:00',
 ];
 
-export function getPublicAvailabilityForDate(dateISO: string): {
-  date: string;
-  activeTechniciansCount: number;
-  slots: SlotAvailabilityItem[];
-} {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateISO)) {
-    throw new Error('Format tanggal harus YYYY-MM-DD.');
+interface EligibleTechPoolItem {
+  id: string;
+  specialtyCategoryIds: ServiceCategoryId[];
+}
+
+function getEligibleTechniciansForCategory(
+  db: DatabaseSync,
+  categoryId: string | undefined,
+  enforceSpecialty: boolean
+): EligibleTechPoolItem[] {
+  const rows = db
+    .prepare(
+      'SELECT id, specialty_category_ids_json FROM technicians WHERE is_active = 1'
+    )
+    .all() as { id: string; specialty_category_ids_json: string }[];
+
+  const parsed: EligibleTechPoolItem[] = rows.map((r) => {
+    let specs: ServiceCategoryId[] = [];
+    try {
+      const arr = JSON.parse(r.specialty_category_ids_json || '[]');
+      if (Array.isArray(arr)) {
+        specs = arr.filter((x): x is ServiceCategoryId => typeof x === 'string');
+      }
+    } catch {
+      specs = [];
+    }
+    return { id: r.id, specialtyCategoryIds: specs };
+  });
+
+  if (!enforceSpecialty || !categoryId || categoryId === 'jasa_custom') {
+    return parsed;
+  }
+  return parsed.filter(
+    (t) =>
+      t.specialtyCategoryIds.length === 0 ||
+      t.specialtyCategoryIds.includes(categoryId as ServiceCategoryId)
+  );
+}
+
+function filterOccupyingOrdersForPool<
+  T extends { category_id: string; technician_id: string | null },
+>(
+  orders: T[],
+  eligibleTechs: EligibleTechPoolItem[],
+  categoryId: string | undefined,
+  enforceSpecialty: boolean
+): T[] {
+  if (!enforceSpecialty || !categoryId || categoryId === 'jasa_custom') {
+    return orders;
+  }
+  const eligibleIds = new Set(eligibleTechs.map((t) => t.id));
+  return orders.filter((row) => {
+    if (row.technician_id) {
+      return eligibleIds.has(row.technician_id);
+    }
+    if (row.category_id === categoryId) {
+      return true;
+    }
+    return eligibleTechs.some(
+      (t) =>
+        t.specialtyCategoryIds.length === 0 ||
+        t.specialtyCategoryIds.includes(row.category_id as ServiceCategoryId)
+    );
+  });
+}
+
+export function getPublicAvailabilityForDate(
+  dateISO: string,
+  categoryId?: string
+): PublicAvailabilityResponse {
+  if (!isValidCalendarDateISO(dateISO)) {
+    throw new HttpError(400, 'Format tanggal harus YYYY-MM-DD yang valid.');
   }
   const db = getDb();
-  const activeTechCount = Math.max(
-    1,
-    (
-      db
-        .prepare('SELECT COUNT(*) AS cnt FROM technicians WHERE is_active = 1')
-        .get() as { cnt: number }
-    ).cnt
+  const settings = getSystemSettings();
+  const enforceSpecialty = settings.enforceTechSpecialtyFilter !== false;
+  const cleanCategoryId = String(categoryId ?? '').trim() || undefined;
+  const bookingMaxDaysAhead =
+    settings.bookingMaxDaysAhead ??
+    DEFAULT_OPERATIONAL_SETTINGS.bookingMaxDaysAhead;
+  const maxOrdersPerTechPerDay =
+    settings.maxOrdersPerTechPerDay ??
+    DEFAULT_OPERATIONAL_SETTINGS.maxOrdersPerTechPerDay;
+
+  const eligibleTechs = getEligibleTechniciansForCategory(
+    db,
+    cleanCategoryId,
+    enforceSpecialty
   );
+  const activeTechCount = eligibleTechs.length;
+
+  const todayWibISO = getJakartaTodayISO();
+  const isPastDate = dateISO < todayWibISO;
+  const maxHorizonISO = addDaysToDateISO(todayWibISO, bookingMaxDaysAhead);
+  const isBeyondHorizon = dateISO > maxHorizonISO;
+  const closedCheck = isDateClosedByPolicy(dateISO, settings);
 
   const dayOrders = db
     .prepare(
-      `SELECT time FROM service_orders
-       WHERE date = ? AND status != 'Dibatalkan'`
+      `SELECT time, category_id, technician_id FROM service_orders
+       WHERE date = ? AND status != 'Dibatalkan' AND is_test = 0`
     )
-    .all(dateISO) as { time: string }[];
+    .all(dateISO) as {
+    time: string;
+    category_id: string;
+    technician_id: string | null;
+  }[];
+
+  const occupyingOrders = filterOccupyingOrdersForPool(
+    dayOrders,
+    eligibleTechs,
+    cleanCategoryId,
+    enforceSpecialty
+  );
 
   const countByHour = new Map<string, number>();
-  for (const row of dayOrders) {
+  for (const row of occupyingOrders) {
     const hourPrefix = String(row.time || '09:00').slice(0, 2) + ':00';
     countByHour.set(hourPrefix, (countByHour.get(hourPrefix) ?? 0) + 1);
   }
 
+  const remainingDailyCapacity =
+    maxOrdersPerTechPerDay > 0
+      ? Math.max(0, activeTechCount * maxOrdersPerTechPerDay - occupyingOrders.length)
+      : Number.POSITIVE_INFINITY;
+
+  const dateBlocked = isPastDate || isBeyondHorizon || closedCheck.closed;
+
   const slots: SlotAvailabilityItem[] = STANDARD_BOOKING_SLOTS.map((slotTime) => {
     const bookedCount = countByHour.get(slotTime) ?? 0;
-    const availableCount = Math.max(0, activeTechCount - bookedCount);
+    const hourlyAvail =
+      dateBlocked || activeTechCount <= 0
+        ? 0
+        : Math.max(0, activeTechCount - bookedCount);
+    const availableCount = Math.min(hourlyAvail, remainingDailyCapacity);
     const status: SlotAvailabilityItem['status'] =
       availableCount === 0
         ? 'penuh'
@@ -2617,9 +3997,19 @@ export function getPublicAvailabilityForDate(dateISO: string): {
     };
   });
 
+  const closedReason = isBeyondHorizon
+    ? `Tanggal ${dateISO} melebihi batas pemesanan maksimal ${bookingMaxDaysAhead} hari ke depan.`
+    : closedCheck.reason;
+
   return {
     date: dateISO,
+    categoryId: cleanCategoryId ?? null,
     activeTechniciansCount: activeTechCount,
+    isClosedDay: closedCheck.closed || isBeyondHorizon,
+    closedReason,
+    bookingMaxDaysAhead,
+    maxOrdersPerTechPerDay,
+    enforceTechSpecialtyFilter: enforceSpecialty,
     slots,
   };
 }
@@ -2802,7 +4192,7 @@ export function updateTechnicianTaskTx(params: {
   expiresAt?: string | null;
 }): TechnicianPortalTask {
   if (!ALLOWED_TECH_STATUSES.has(params.status)) {
-    throw new Error('Status lapangan hanya boleh Dijadwalkan, Dikerjakan, atau Selesai.');
+    throw new HttpError(400, 'Status lapangan hanya boleh Dijadwalkan, Dikerjakan, atau Selesai.');
   }
   const cleanBefore = sanitizeIncomingPhotos(params.beforePhotos);
   const cleanAfter = sanitizeIncomingPhotos(params.afterPhotos);
@@ -2814,7 +4204,7 @@ export function updateTechnicianTaskTx(params: {
   try {
     const existing = db
       .prepare(
-        `SELECT so.id, so.invoice_number, so.status, so.status_changed_at, t.name AS tech_name, t.is_active AS tech_active
+        `SELECT so.id, so.invoice_number, so.status, so.status_changed_at, so.is_test, t.name AS tech_name, t.is_active AS tech_active
          FROM service_orders so
          INNER JOIN technicians t ON t.id = so.technician_id
          WHERE so.id = ? AND so.technician_id = ?`
@@ -2825,17 +4215,24 @@ export function updateTechnicianTaskTx(params: {
           invoice_number: string;
           status: OrderStatus;
           status_changed_at: string | null;
+          is_test: number;
           tech_name: string;
           tech_active: number;
         }
       | undefined;
 
     if (!existing || existing.tech_active === 0) {
-      throw new Error('Akses tugas teknisi tidak valid atau penugasan telah dialihkan.');
+      throw new HttpError(403, 'Akses tugas teknisi tidak valid atau penugasan telah dialihkan.');
     }
 
     if (existing.status === 'Dibatalkan') {
-      throw new Error('Order ini sudah dibatalkan oleh admin.');
+      throw new HttpError(409, 'Order ini sudah dibatalkan oleh admin.');
+    }
+    if (existing.status === 'Selesai') {
+      throw new HttpError(409, 'Order ini sudah berstatus Selesai dan terkunci.');
+    }
+    if (existing.status === 'Dikerjakan' && params.status === 'Dijadwalkan') {
+      throw new HttpError(409, 'Order yang sedang Dikerjakan tidak dapat dikembalikan ke Dijadwalkan.');
     }
 
     const statusChangedAt =
@@ -2875,7 +4272,9 @@ export function updateTechnicianTaskTx(params: {
 
     db.exec('COMMIT');
     syncTechTokenExpiryForOrderStatus(params.orderId, params.status, nowISO);
-    enqueueSheetsSync('sync_order', params.orderId, { action: 'tech_update', status: params.status });
+    if (existing.is_test === 0) {
+      enqueueSheetsSync('sync_order', params.orderId, { action: 'tech_update', status: params.status });
+    }
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -2891,4 +4290,133 @@ export function updateTechnicianTaskTx(params: {
   }
   return updated;
 }
+
+export function getOrderLedgerSummaryTx(orderId: string): {
+  summary: LedgerBalanceSummary;
+  transactions: LedgerTransactionRecord[];
+  ledgerEnabled: boolean;
+} {
+  const db = getDb();
+  const ledgerEnabled = hasTable(db, 'payment_ledger');
+  return {
+    ledgerEnabled,
+    summary: getLedgerNetForOrder(db, orderId),
+    transactions: listLedgerTransactionsForOrder(db, orderId),
+  };
+}
+
+export function recordOrderLedgerMutationTx(input: {
+  orderId: string;
+  transactionType: LedgerTransactionType;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  notes?: string;
+  referenceTransactionId?: string | null;
+  createdBy: string;
+  idempotencyKey?: string | null;
+  metadata?: Record<string, unknown>;
+}): {
+  transaction: LedgerTransactionRecord;
+  duplicate: boolean;
+  summary: LedgerBalanceSummary;
+  transactions: LedgerTransactionRecord[];
+} {
+  const db = getDb();
+  const method = VALID_PAYMENT_METHODS.has(input.paymentMethod)
+    ? input.paymentMethod
+    : 'Transfer Bank';
+
+  const result = executeMutationWithEnqueue(db, {
+    ...input,
+    paymentMethod: method,
+  });
+
+  return {
+    ...result,
+    transactions: listLedgerTransactionsForOrder(db, input.orderId),
+  };
+}
+
+function executeMutationWithEnqueue(
+  db: DatabaseSync,
+  input: RecordLedgerInput
+) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const orderRow = db
+      .prepare('SELECT is_test FROM service_orders WHERE id = ?')
+      .get(input.orderId) as { is_test: number } | undefined;
+    const res = executeLedgerMutationInOpenTx(db, input);
+    db.exec('COMMIT');
+    if (!res.duplicate && orderRow && orderRow.is_test === 0) {
+      enqueueSheetsSync('sync_order', input.orderId, {
+        action: 'ledger_tx',
+        txType: input.transactionType,
+      });
+    }
+    return res;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export function getFinancialReconciliationTx(): Phase3ReconciliationReport & {
+  ledgerEnabled: boolean;
+} {
+  const db = getDb();
+  if (!hasTable(db, 'payment_ledger')) {
+    const count = (sql: string) =>
+      Number((db.prepare(sql).get() as { cnt: number }).cnt);
+    const customersCount = count('SELECT COUNT(*) AS cnt FROM customers');
+    const ordersCount = count(
+      'SELECT COUNT(*) AS cnt FROM service_orders WHERE is_test = 0'
+    );
+    const invoicesCount = count(
+      'SELECT COUNT(DISTINCT invoice_number) AS cnt FROM service_orders WHERE is_test = 0'
+    );
+    const auditEventsCount = count('SELECT COUNT(*) AS cnt FROM audit_events');
+    const totalOrderValueIdr = count(
+      "SELECT COALESCE(SUM(total_price), 0) AS cnt FROM service_orders WHERE is_test = 0 AND status != 'Dibatalkan'"
+    );
+    const netCollectedIdr = count(
+      "SELECT COALESCE(SUM(paid_amount), 0) AS cnt FROM service_orders WHERE is_test = 0 AND status != 'Dibatalkan'"
+    );
+    const totalReceivableIdr = count(
+      "SELECT COALESCE(SUM(MAX(0, total_price - paid_amount)), 0) AS cnt FROM service_orders WHERE is_test = 0 AND status != 'Dibatalkan'"
+    );
+    const duplicateInvoices = count(
+      `SELECT COUNT(*) AS cnt FROM (
+         SELECT invoice_number FROM service_orders WHERE is_test = 0 GROUP BY invoice_number HAVING COUNT(*) > 1
+       )`
+    );
+    return {
+      ledgerEnabled: false,
+      customersCount,
+      ordersCount,
+      invoicesCount,
+      ledgerTransactionsCount: 0,
+      auditEventsCount,
+      totalOrderValueIdr,
+      grossPaidInflowIdr: netCollectedIdr,
+      totalRefundsIdr: 0,
+      netCollectedIdr,
+      totalReceivableIdr,
+      orphanOrderCustomers: 0,
+      orphanLedgerOrders: 0,
+      orderLedgerMismatches: 0,
+      duplicateInvoices,
+      ok: ordersCount === invoicesCount && duplicateInvoices === 0,
+    };
+  }
+  return {
+    ledgerEnabled: true,
+    ...runPhase3Reconciliation(db),
+  };
+}
+
 

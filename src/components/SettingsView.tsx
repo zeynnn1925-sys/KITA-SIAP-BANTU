@@ -18,7 +18,13 @@ import {
   ShieldCheck,
   Upload,
 } from 'lucide-react';
-import { ActiveTab, DailyBackupInfo, SystemSettings } from '../types';
+import {
+  ActiveTab,
+  DailyBackupInfo,
+  DpCancellationPolicy,
+  InvoiceNumberFormat,
+  SystemSettings,
+} from '../types';
 import { normalizeBaseUrl } from '../utils/format';
 import { KsbBrandMark } from './icons/KsbIcons';
 
@@ -101,6 +107,67 @@ export function SettingsView({
     setEmbedAllowedInput(settings?.embedAllowedOrigins ?? '');
   }, [settings?.publicBaseUrl, settings?.embedAllowedOrigins]);
 
+  const [bookingMaxDaysInput, setBookingMaxDaysInput] = useState<number>(
+    settings?.bookingMaxDaysAhead ?? 90
+  );
+  const [maxOrdersPerTechInput, setMaxOrdersPerTechInput] = useState<number>(
+    settings?.maxOrdersPerTechPerDay ?? 4
+  );
+  const [enforceSpecialtyInput, setEnforceSpecialtyInput] = useState<boolean>(
+    settings?.enforceTechSpecialtyFilter ?? true
+  );
+  const [closedWeekdaysInput, setClosedWeekdaysInput] = useState<number[]>(
+    settings?.closedWeekdays ?? []
+  );
+  const [holidayDatesInput, setHolidayDatesInput] = useState<string>(
+    (settings?.holidayDatesISO ?? []).join(', ')
+  );
+  const [dpPolicyInput, setDpPolicyInput] = useState<DpCancellationPolicy>(
+    settings?.dpCancellationPolicy ?? 'refund_or_forfeit'
+  );
+  const [lunasSurveyDeductionInput, setLunasSurveyDeductionInput] = useState<number>(
+    settings?.lunasSurveyDeductionIdr ?? 0
+  );
+  const [requireRefundRefInput, setRequireRefundRefInput] = useState<boolean>(
+    settings?.requireRefundReference ?? true
+  );
+  const [invoiceFormatInput, setInvoiceFormatInput] = useState<InvoiceNumberFormat>(
+    settings?.invoiceFormat ?? 'KSB-YYMMDD-XXX'
+  );
+  const [auditRetentionInput, setAuditRetentionInput] = useState<number>(
+    settings?.auditRetentionDays ?? 730
+  );
+  const [backupRetentionInput, setBackupRetentionInput] = useState<number>(
+    settings?.backupRetentionDays ?? 30
+  );
+  const [preRestoreRetentionInput, setPreRestoreRetentionInput] = useState<number>(
+    settings?.preRestoreRetentionDays ?? 7
+  );
+  const [mediaRetentionInput, setMediaRetentionInput] = useState<number>(
+    settings?.mediaRetentionDays ?? 365
+  );
+  const [savingOpsPolicy, setSavingOpsPolicy] = useState(false);
+  const [opsPolicyFeedback, setOpsPolicyFeedback] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setBookingMaxDaysInput(settings?.bookingMaxDaysAhead ?? 90);
+    setMaxOrdersPerTechInput(settings?.maxOrdersPerTechPerDay ?? 4);
+    setEnforceSpecialtyInput(settings?.enforceTechSpecialtyFilter ?? true);
+    setClosedWeekdaysInput(settings?.closedWeekdays ?? []);
+    setHolidayDatesInput((settings?.holidayDatesISO ?? []).join(', '));
+    setDpPolicyInput(settings?.dpCancellationPolicy ?? 'refund_or_forfeit');
+    setLunasSurveyDeductionInput(settings?.lunasSurveyDeductionIdr ?? 0);
+    setRequireRefundRefInput(settings?.requireRefundReference ?? true);
+    setInvoiceFormatInput(settings?.invoiceFormat ?? 'KSB-YYMMDD-XXX');
+    setAuditRetentionInput(settings?.auditRetentionDays ?? 730);
+    setBackupRetentionInput(settings?.backupRetentionDays ?? 30);
+    setPreRestoreRetentionInput(settings?.preRestoreRetentionDays ?? 7);
+    setMediaRetentionInput(settings?.mediaRetentionDays ?? 365);
+  }, [settings]);
+
   const [serverDataDir, setServerDataDir] = useState<string>('');
   const [serverBackups, setServerBackups] = useState<DailyBackupInfo[]>([]);
   const [loadingBackups, setLoadingBackups] = useState(false);
@@ -165,10 +232,10 @@ export function SettingsView({
   const handlePasscodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasscodeFeedback(null);
-    if (newPasscode.trim().length < 6) {
+    if (newPasscode.trim().length < 8) {
       setPasscodeFeedback({
         tone: 'err',
-        text: 'Passcode baru minimal 6 karakter.',
+        text: 'Passcode baru minimal 8 karakter.',
       });
       return;
     }
@@ -224,6 +291,56 @@ export function SettingsView({
         text: res.error || 'Gagal menyimpan pengaturan domain.',
       });
       onToast?.(res.error || 'Gagal menyimpan pengaturan domain.', 'err');
+    }
+  };
+
+  const toggleClosedWeekday = (dayIdx: number) => {
+    setClosedWeekdaysInput((prev) =>
+      prev.includes(dayIdx)
+        ? prev.filter((d) => d !== dayIdx)
+        : [...prev, dayIdx].sort((a, b) => a - b)
+    );
+  };
+
+  const handleSaveOperationalPolicies = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateSettings) return;
+    setOpsPolicyFeedback(null);
+    setSavingOpsPolicy(true);
+    const parsedHolidays = holidayDatesInput
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = await onUpdateSettings({
+      publicBaseUrl: normalizedPreviewUrl,
+      embedAllowedOrigins: embedAllowedInput.trim(),
+      bookingMaxDaysAhead: Number(bookingMaxDaysInput),
+      closedWeekdays: closedWeekdaysInput,
+      holidayDatesISO: parsedHolidays,
+      maxOrdersPerTechPerDay: Number(maxOrdersPerTechInput),
+      enforceTechSpecialtyFilter: enforceSpecialtyInput,
+      dpCancellationPolicy: dpPolicyInput,
+      lunasSurveyDeductionIdr: Number(lunasSurveyDeductionInput),
+      requireRefundReference: requireRefundRefInput,
+      invoiceFormat: invoiceFormatInput,
+      auditRetentionDays: Number(auditRetentionInput),
+      backupRetentionDays: Number(backupRetentionInput),
+      preRestoreRetentionDays: Number(preRestoreRetentionInput),
+      mediaRetentionDays: Number(mediaRetentionInput),
+    });
+    setSavingOpsPolicy(false);
+    if (res.ok) {
+      setOpsPolicyFeedback({
+        tone: 'ok',
+        text: 'Seluruh 12 kebijakan operasional, jadwal booking, keuangan, dan retensi berhasil disimpan.',
+      });
+      onToast?.('Kebijakan operasional pemilik berhasil diperbarui.', 'ok');
+    } else {
+      setOpsPolicyFeedback({
+        tone: 'err',
+        text: res.error || 'Gagal menyimpan kebijakan operasional.',
+      });
+      onToast?.(res.error || 'Gagal menyimpan kebijakan operasional.', 'err');
     }
   };
 
@@ -546,7 +663,8 @@ export function SettingsView({
                 </div>
                 <p className="mt-1 text-xs text-[var(--memphis-plum)]/85">
                   Server membuat snapshot JSON harian otomatis di penyimpanan persisten
-                  {serverDataDir ? ` (${serverDataDir})` : ''} dan menyimpan maksimal 14 hari terakhir.
+                  {serverDataDir ? ` (${serverDataDir})` : ''} dan menyimpan maksimal{' '}
+                  {settings?.backupRetentionDays ?? 30} hari terakhir.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -609,6 +727,266 @@ export function SettingsView({
         )}
       </section>
 
+      {/* Kebijakan Operasional, Booking & Retensi (12 Keputusan Pemilik) */}
+      {onUpdateSettings && (
+        <section className="rounded-2xl border-[2.5px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-5 shadow-[6px_6px_0_0_var(--memphis-plum)]">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b-2 border-[var(--memphis-plum)] pb-3">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-10 w-10 items-center justify-center rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-mint)]">
+                <CalendarClock className="h-5 w-5 text-[var(--memphis-plum)]" />
+              </span>
+              <div>
+                <h3 className="font-mono text-base font-bold text-[var(--memphis-plum)]">
+                  Kebijakan Operasional, Booking & Retensi (Keputusan Pemilik)
+                </h3>
+                <p className="text-xs text-[var(--memphis-plum)]/80">
+                  Aturan jadwal booking publik, kapasitas teknisi, kebijakan batal/refund, format invoice, dan masa simpan data.
+                </p>
+              </div>
+            </div>
+            <span className="rounded-lg border-2 border-[var(--memphis-plum)] bg-[var(--memphis-yellow)] px-2.5 py-1 font-mono text-[11px] font-bold text-[var(--memphis-plum)]">
+              RBAC 6 Role · Refund Terkunci (Owner/Finance)
+            </span>
+          </div>
+
+          <form onSubmit={handleSaveOperationalPolicies} className="space-y-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Batas Booking ke Depan (Hari)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={bookingMaxDaysInput}
+                  onChange={(e) => setBookingMaxDaysInput(Number(e.target.value))}
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Maks Order / Teknisi / Hari (0 = Bebas)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={24}
+                  value={maxOrdersPerTechInput}
+                  onChange={(e) => setMaxOrdersPerTechInput(Number(e.target.value))}
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Format Nomor Invoice
+                </label>
+                <select
+                  value={invoiceFormatInput}
+                  onChange={(e) =>
+                    setInvoiceFormatInput(e.target.value as InvoiceNumberFormat)
+                  }
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)]"
+                >
+                  <option value="KSB-YYMMDD-XXX">KSB-YYMMDD-XXX (3 digit)</option>
+                  <option value="KSB-YYYYMMDD-XXXX">KSB-YYYYMMDD-XXXX (4 digit)</option>
+                </select>
+              </div>
+
+              <div className="flex items-end">
+                <label className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-mint)]/25 px-3 py-2 text-xs font-bold text-[var(--memphis-plum)]">
+                  <input
+                    type="checkbox"
+                    checked={enforceSpecialtyInput}
+                    onChange={(e) => setEnforceSpecialtyInput(e.target.checked)}
+                    className="h-4 w-4 accent-[var(--memphis-plum)]"
+                  />
+                  <span>Filter Spesialisasi Teknisi Aktif</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-yellow)]/20 p-3">
+                <div className="mb-2 text-xs font-bold text-[var(--memphis-plum)]">
+                  Hari Tutup Operasional Rutin (WIB)
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { idx: 1, label: 'Senin' },
+                    { idx: 2, label: 'Selasa' },
+                    { idx: 3, label: 'Rabu' },
+                    { idx: 4, label: 'Kamis' },
+                    { idx: 5, label: 'Jumat' },
+                    { idx: 6, label: 'Sabtu' },
+                    { idx: 0, label: 'Minggu' },
+                  ].map((d) => {
+                    const checked = closedWeekdaysInput.includes(d.idx);
+                    return (
+                      <button
+                        key={d.idx}
+                        type="button"
+                        onClick={() => toggleClosedWeekday(d.idx)}
+                        className={`min-h-[36px] rounded-lg border-2 border-[var(--memphis-plum)] px-2.5 text-xs font-bold transition-colors ${
+                          checked
+                            ? 'bg-[var(--memphis-pink)] text-[var(--memphis-cream)]'
+                            : 'bg-[var(--memphis-cream)] text-[var(--memphis-plum)]'
+                        }`}
+                      >
+                        {checked ? `Tutup: ${d.label}` : d.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Tanggal Libur Khusus (YYYY-MM-DD, pisahkan koma)
+                </label>
+                <input
+                  type="text"
+                  value={holidayDatesInput}
+                  onChange={(e) => setHolidayDatesInput(e.target.value)}
+                  placeholder="Contoh: 2026-12-25, 2027-01-01"
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)]"
+                />
+                <p className="mt-1 text-[11px] text-[var(--memphis-plum)]/75">
+                  Slot jam publik resmi tetap 08:00–16:00 WIB (istirahat 12:00).
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Kebijakan Pembatalan Order DP
+                </label>
+                <select
+                  value={dpPolicyInput}
+                  onChange={(e) =>
+                    setDpPolicyInput(e.target.value as DpCancellationPolicy)
+                  }
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 text-xs font-bold text-[var(--memphis-plum)]"
+                >
+                  <option value="refund_or_forfeit">Refund atau Catat DP Hangus (Forfeit)</option>
+                  <option value="require_refund">Wajib Refund Penuh via Ledger</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Potongan Biaya Survei Refund Lunas (Rp)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={1000000}
+                  step={5000}
+                  value={lunasSurveyDeductionInput}
+                  onChange={(e) => setLunasSurveyDeductionInput(Number(e.target.value))}
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
+                />
+              </div>
+
+              <div className="flex items-end">
+                <label className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-mint)]/25 px-3 py-2 text-xs font-bold text-[var(--memphis-plum)]">
+                  <input
+                    type="checkbox"
+                    checked={requireRefundRefInput}
+                    onChange={(e) => setRequireRefundRefInput(e.target.checked)}
+                    className="h-4 w-4 accent-[var(--memphis-plum)]"
+                  />
+                  <span>Wajib Bukti/Ref Transfer Refund</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Retensi Backup Harian (Hari)
+                </label>
+                <input
+                  type="number"
+                  min={7}
+                  max={365}
+                  value={backupRetentionInput}
+                  onChange={(e) => setBackupRetentionInput(Number(e.target.value))}
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Retensi Pre-Restore Snapshot (Hari)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={90}
+                  value={preRestoreRetentionInput}
+                  onChange={(e) => setPreRestoreRetentionInput(Number(e.target.value))}
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Retensi Aktif Audit Log (Hari)
+                </label>
+                <input
+                  type="number"
+                  min={90}
+                  max={3650}
+                  value={auditRetentionInput}
+                  onChange={(e) => setAuditRetentionInput(Number(e.target.value))}
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
+                  Retensi Foto & Dokumen (Hari)
+                </label>
+                <input
+                  type="number"
+                  min={30}
+                  max={3650}
+                  value={mediaRetentionInput}
+                  onChange={(e) => setMediaRetentionInput(Number(e.target.value))}
+                  className="memphis-focus h-11 w-full rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3 font-mono text-xs font-bold text-[var(--memphis-plum)] tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <p className="text-[11px] font-medium text-[var(--memphis-plum)]/75">
+                Perubahan tersimpan permanen di tabel <code className="font-mono">app_settings</code> dan tercatat di jejak audit.
+              </p>
+              <button
+                type="submit"
+                disabled={savingOpsPolicy}
+                className="memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-yellow)] px-5 text-xs font-bold text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-plum)] disabled:opacity-50"
+              >
+                {savingOpsPolicy ? 'Menyimpan...' : 'Simpan Kebijakan Operasional'}
+              </button>
+            </div>
+
+            {opsPolicyFeedback && (
+              <div
+                className={`rounded-xl border-2 px-3.5 py-2 text-xs font-bold ${
+                  opsPolicyFeedback.tone === 'ok'
+                    ? 'border-[var(--memphis-plum)] bg-[var(--memphis-mint)] text-[var(--memphis-plum)]'
+                    : 'border-[var(--memphis-pink)] bg-[var(--memphis-plum)] text-[var(--memphis-yellow)]'
+                }`}
+              >
+                {opsPolicyFeedback.text}
+              </div>
+            )}
+          </form>
+        </section>
+      )}
+
       {/* Keamanan & Kunci Akses Admin */}
       <section className="rounded-2xl border-[2.5px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-5 shadow-[6px_6px_0_0_var(--memphis-plum)]">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b-2 border-[var(--memphis-plum)] pb-3">
@@ -669,7 +1047,7 @@ export function SettingsView({
           </div>
           <div>
             <label className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]">
-              Passcode Baru (min. 6 karakter)
+              Passcode Baru (min. 8 karakter)
             </label>
             <input
               type={showPasscodes ? 'text' : 'password'}

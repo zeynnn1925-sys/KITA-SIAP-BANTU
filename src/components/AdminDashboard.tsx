@@ -38,9 +38,32 @@ import { OmnichannelHubView } from './OmnichannelHubView';
 import { OrderIntakeDrawer, OrderPrefill } from './OrderIntakeDrawer';
 import { OrdersTable } from './OrdersTable';
 import { ScheduleDispatchView } from './ScheduleDispatchView';
+import { SentinelView } from './SentinelView';
 import { SettingsView } from './SettingsView';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
+
+const VALID_ADMIN_TABS: readonly ActiveTab[] = [
+  'dashboard',
+  'orders',
+  'schedule',
+  'customers',
+  'tariffs',
+  'channels',
+  'sheets',
+  'audit',
+  'sentinel',
+  'settings',
+];
+
+function resolveInitialAdminTab(): ActiveTab {
+  if (typeof window === 'undefined') return 'dashboard';
+  const param = new URLSearchParams(window.location.search).get('tab');
+  if (param && (VALID_ADMIN_TABS as readonly string[]).includes(param)) {
+    return param as ActiveTab;
+  }
+  return 'dashboard';
+}
 
 export interface AdminDashboardProps {
   orders: ServiceOrder[];
@@ -67,6 +90,12 @@ export interface AdminDashboardProps {
   onRefreshSheetsMirror: () => Promise<SheetsMirrorStatus | null>;
   onResyncSheetsMirror: () => Promise<{
     ok: boolean;
+    status?: SheetsMirrorStatus;
+    error?: string;
+  }>;
+  onRetryFailedSheetsMirror?: () => Promise<{
+    ok: boolean;
+    requeuedCount?: number;
     status?: SheetsMirrorStatus;
     error?: string;
   }>;
@@ -125,6 +154,9 @@ export interface AdminDashboardProps {
   onImportBackupData: (
     rawJson: string
   ) => Promise<{ ok: boolean; message: string }>;
+  onImportSheetsOrders: (
+    orders: ServiceOrder[]
+  ) => Promise<{ ok: boolean; message: string }>;
   onResetSampleData: () => Promise<void>;
 }
 
@@ -147,6 +179,7 @@ export default function AdminDashboard({
   onUpdateSettings,
   onRefreshSheetsMirror,
   onResyncSheetsMirror,
+  onRetryFailedSheetsMirror,
   onClearTestOrders,
   onDismissIncomingAlert,
   onSimulateWebhookLead,
@@ -168,9 +201,10 @@ export default function AdminDashboard({
   onRunServerBackup,
   onDownloadServerBackup,
   onImportBackupData,
+  onImportSheetsOrders,
   onResetSampleData,
 }: AdminDashboardProps) {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
+  const [activeTab, setActiveTab] = useState<ActiveTab>(resolveInitialAdminTab);
   const [orderDrawerOpen, setOrderDrawerOpen] = useState(false);
   const [editingOrder, setEditingOrder] = useState<ServiceOrder | null>(null);
   const [orderPrefill, setOrderPrefill] = useState<OrderPrefill | null>(null);
@@ -325,16 +359,21 @@ export default function AdminDashboard({
           : `Order baru ${saved.invoiceNumber} berhasil disimpan.`
       );
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'Gagal menyimpan order.',
-        'err'
-      );
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan order.';
+      showToast(msg, 'err');
+      throw err;
     }
   };
 
   const handleDeleteOrder = async (orderId: string) => {
-    await onDeleteOrder(orderId);
-    showToast('Order berhasil dihapus.');
+    try {
+      await onDeleteOrder(orderId);
+      showToast('Order berhasil dihapus.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghapus order.';
+      showToast(msg, 'err');
+      throw err;
+    }
   };
 
   const handleExportCSV = () => {
@@ -353,10 +392,17 @@ export default function AdminDashboard({
   };
 
   const handleResetSample = async () => {
-    await onResetSampleData();
-    showToast(
-      'Database order & teknisi dikosongkan dan master tarif dikembalikan ke standar awal.'
-    );
+    try {
+      await onResetSampleData();
+      showToast(
+        'Database order & teknisi dikosongkan dan master tarif dikembalikan ke standar awal.'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal mengosongkan data sampel.',
+        'err'
+      );
+    }
   };
 
   const handleCreateRepeatOrder = (customer: CustomerRecord) => {
@@ -421,9 +467,18 @@ export default function AdminDashboard({
               onClearInitialCategoryFilter={() => setOrdersInitialCategory('all')}
               onEditOrder={openEditOrderDrawer}
               onOpenInvoice={(ord) => setInvoiceOrderId(ord.id)}
-              onUpdateStatus={(id, st) => {
-                onUpdateOrderStatus(id, st);
-                showToast(`Status order diubah menjadi ${st}.`);
+              onUpdateStatus={async (id, st) => {
+                try {
+                  await onUpdateOrderStatus(id, st);
+                  showToast(`Status order diubah menjadi ${st}.`);
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : 'Gagal mengubah status order.',
+                    'err'
+                  );
+                }
               }}
               onClearTestOrders={async () => {
                 const res = await onClearTestOrders();
@@ -447,33 +502,70 @@ export default function AdminDashboard({
               publicBaseUrl={settings.publicBaseUrl}
               onEditOrder={openEditOrderDrawer}
               onOpenInvoice={(ord) => setInvoiceOrderId(ord.id)}
-              onUpdateOrderStatus={(id, st) => {
-                onUpdateOrderStatus(id, st);
-                showToast(`Status order diubah menjadi ${st}.`);
+              onUpdateOrderStatus={async (id, st) => {
+                try {
+                  await onUpdateOrderStatus(id, st);
+                  showToast(`Status order diubah menjadi ${st}.`);
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : 'Gagal mengubah status order.',
+                    'err'
+                  );
+                }
               }}
               onNewOrderForDate={(dateISO, technicianId) =>
                 openNewOrderDrawer({ date: dateISO, technicianId })
               }
               onUpsertTechnician={async (input) => {
-                const saved = await onUpsertTechnician(input);
-                showToast(
-                  input.id
-                    ? `Data teknisi ${saved.name} diperbarui.`
-                    : `Teknisi baru ${saved.name} ditambahkan.`
-                );
-                return saved;
+                try {
+                  const saved = await onUpsertTechnician(input);
+                  showToast(
+                    input.id
+                      ? `Data teknisi ${saved.name} diperbarui.`
+                      : `Teknisi baru ${saved.name} ditambahkan.`
+                  );
+                  return saved;
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : 'Gagal menyimpan data teknisi.',
+                    'err'
+                  );
+                  throw err;
+                }
               }}
-              onToggleTechnicianActive={(techId, isActive) => {
-                onToggleTechnicianActive(techId, isActive);
-                showToast(
-                  isActive
-                    ? 'Status mitra teknisi diaktifkan.'
-                    : 'Status mitra teknisi dinonaktifkan.'
-                );
+              onToggleTechnicianActive={async (techId, isActive) => {
+                try {
+                  await onToggleTechnicianActive(techId, isActive);
+                  showToast(
+                    isActive
+                      ? 'Status mitra teknisi diaktifkan.'
+                      : 'Status mitra teknisi dinonaktifkan.'
+                  );
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : 'Gagal mengubah status mitra teknisi.',
+                    'err'
+                  );
+                }
               }}
-              onDeleteTechnician={(techId) => {
-                onDeleteTechnician(techId);
-                showToast('Data teknisi dihapus dari roster.');
+              onDeleteTechnician={async (techId) => {
+                try {
+                  await onDeleteTechnician(techId);
+                  showToast('Data teknisi dihapus dari roster.');
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : 'Gagal menghapus data teknisi.',
+                    'err'
+                  );
+                }
               }}
               onRotateTechToken={async (orderId) => {
                 const res = await onRotateOrderTechToken(orderId);
@@ -513,8 +605,17 @@ export default function AdminDashboard({
               onCreateCategory={onCreateCategoryTariff}
               onArchiveCategory={onToggleArchiveCategory}
               onResetDefaults={async () => {
-                await onResetTariffsToDefault();
-                showToast('Master tarif dikembalikan ke standar awal.');
+                try {
+                  await onResetTariffsToDefault();
+                  showToast('Master tarif dikembalikan ke standar awal.');
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : 'Gagal mereset master tarif.',
+                    'err'
+                  );
+                }
               }}
               onToast={showToast}
             />
@@ -543,10 +644,9 @@ export default function AdminDashboard({
               sheetsMirror={sheetsMirror}
               onRefreshSheetsMirror={onRefreshSheetsMirror}
               onResyncSheetsMirror={onResyncSheetsMirror}
+              onRetryFailedSheetsMirror={onRetryFailedSheetsMirror}
               onImportOrdersFromSheet={async (importedOrders) => {
-                const res = await onImportBackupData(
-                  JSON.stringify({ orders: importedOrders, tariffs, technicians })
-                );
+                const res = await onImportSheetsOrders(importedOrders);
                 if (!res.ok) {
                   throw new Error(res.message);
                 }
@@ -566,6 +666,8 @@ export default function AdminDashboard({
               }}
             />
           )}
+
+          {activeTab === 'sentinel' && <SentinelView onToast={showToast} />}
 
           {activeTab === 'settings' && (
             <SettingsView
@@ -636,9 +738,19 @@ export default function AdminDashboard({
         order={invoiceOrder}
         publicBaseUrl={settings.publicBaseUrl}
         onClose={() => setInvoiceOrderId(null)}
-        onUpdatePayment={(orderId, paymentStatus, paymentMethod, paidAmount) => {
-          onUpdateOrderPayment(orderId, paymentStatus, paymentMethod, paidAmount);
-          showToast(`Pembayaran diperbarui: ${paymentStatus} (${paymentMethod}).`);
+        onUpdatePayment={async (orderId, paymentStatus, paymentMethod, paidAmount) => {
+          try {
+            await onUpdateOrderPayment(orderId, paymentStatus, paymentMethod, paidAmount);
+            showToast(`Pembayaran diperbarui: ${paymentStatus} (${paymentMethod}).`);
+          } catch (err) {
+            showToast(
+              err instanceof Error
+                ? err.message
+                : 'Gagal memperbarui pembayaran order.',
+              'err'
+            );
+            throw err;
+          }
         }}
         onEditOrder={(ord) => {
           setInvoiceOrderId(null);

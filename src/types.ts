@@ -184,9 +184,25 @@ export interface PublicServiceCatalogItem {
   conditions: TariffConditionOption[];
 }
 
+export type DpCancellationPolicy = 'refund_or_forfeit' | 'require_refund';
+export type InvoiceNumberFormat = 'KSB-YYMMDD-XXX' | 'KSB-YYYYMMDD-XXXX';
+
 export interface SystemSettings {
   publicBaseUrl: string;
   embedAllowedOrigins: string;
+  bookingMaxDaysAhead?: number;
+  closedWeekdays?: number[];
+  holidayDatesISO?: string[];
+  maxOrdersPerTechPerDay?: number;
+  enforceTechSpecialtyFilter?: boolean;
+  dpCancellationPolicy?: DpCancellationPolicy;
+  lunasSurveyDeductionIdr?: number;
+  requireRefundReference?: boolean;
+  invoiceFormat?: InvoiceNumberFormat;
+  auditRetentionDays?: number;
+  backupRetentionDays?: number;
+  preRestoreRetentionDays?: number;
+  mediaRetentionDays?: number;
 }
 
 export interface SheetsMirrorStatus {
@@ -267,6 +283,18 @@ export interface SlotAvailabilityItem {
   status: 'tersedia' | 'terbatas' | 'penuh';
 }
 
+export interface PublicAvailabilityResponse {
+  date: string;
+  categoryId?: string | null;
+  activeTechniciansCount: number;
+  isClosedDay: boolean;
+  closedReason: string | null;
+  bookingMaxDaysAhead: number;
+  maxOrdersPerTechPerDay: number;
+  enforceTechSpecialtyFilter: boolean;
+  slots: SlotAvailabilityItem[];
+}
+
 export type FollowUpStatus =
   | 'Jatuh Tempo'
   | 'Perlu Follow-Up'
@@ -314,6 +342,7 @@ export type ActiveTab =
   | 'channels'
   | 'sheets'
   | 'audit'
+  | 'sentinel'
   | 'settings';
 
 export type DatePeriodFilter = 'all' | 'today' | '7d' | '30d' | 'month' | 'custom';
@@ -394,5 +423,137 @@ export interface AdisAuditReport {
   dataDictionary: AdisDataContractField[];
   formulas: AdisFormulaDefinition[];
 }
+
+export type AdisBiPeriodKey = 'daily' | 'weekly' | 'monthly' | 'annual';
+
+export interface AdisBiPeriodMetrics {
+  period: AdisBiPeriodKey;
+  label: string;
+  startDate: string;
+  endDate: string;
+  ordersCount: number;
+  completedOrdersCount: number;
+  cancelledOrdersCount: number;
+  pipelineRevenueIdr: number;
+  completedRevenueIdr: number;
+  cashReceivedGrossIdr: number;
+  refundsIdr: number;
+  netCashCollectedIdr: number;
+  outstandingReceivableIdr: number;
+  expensesOperationalIdr: number;
+  expensesTechnicianFeeIdr: number;
+  totalExpensesIdr: number;
+  grossProfitCompletedIdr: number;
+  netProfitCompletedIdr: number;
+}
+
+export interface AdisBiServicePerformanceItem {
+  categoryId: string;
+  categoryName: string;
+  ordersCount: number;
+  completedCount: number;
+  pipelineRevenueIdr: number;
+  completedRevenueIdr: number;
+  expensesIdr: number;
+  netProfitIdr: number;
+  netMarginPct: number;
+  shareOfPipelinePct: number;
+}
+
+export interface AdisBiTechnicianPerformanceItem {
+  technicianId: string;
+  technicianName: string;
+  isActive: boolean;
+  assignedCount: number;
+  completedCount: number;
+  completionRatePct: number;
+  totalRevenueHandledIdr: number;
+  totalFeeEarnedIdr: number;
+}
+
+export interface AdisBiTopCustomerItem {
+  customerId: string;
+  name: string;
+  maskedPhone: string;
+  ordersCount: number;
+  completedOrdersCount: number;
+  ltvIdr: number;
+}
+
+export interface AdisBiLeadConversionItem {
+  leadSource: string;
+  totalLeads: number;
+  completedCount: number;
+  cancelledCount: number;
+  conversionRatePct: number;
+  pipelineRevenueIdr: number;
+}
+
+export interface AdisBiReconciliationCheck {
+  name: string;
+  passed: boolean;
+  diffIdr: number;
+  detail: string;
+}
+
+export interface AdisBiReport {
+  generatedAtUtc: string;
+  referenceDateISO: string;
+  ledgerActive: boolean;
+  financialSummary: {
+    ordersCount: number;
+    validOrdersCount: number;
+    completedOrdersCount: number;
+    cancelledOrdersCount: number;
+    pipelineRevenueIdr: number;
+    completedRevenueIdr: number;
+    cancelledValueIdr: number;
+    cashReceivedGrossIdr: number;
+    refundsIdr: number;
+    netCashCollectedIdr: number;
+    outstandingReceivableIdr: number;
+    expensesOperationalIdr: number;
+    expensesTechnicianFeeIdr: number;
+    totalExpensesIdr: number;
+    completedOperationalCostIdr: number;
+    completedTechnicianFeeIdr: number;
+    grossProfitCompletedIdr: number;
+    netProfitCompletedIdr: number;
+  };
+  periods: AdisBiPeriodMetrics[];
+  servicePerformance: AdisBiServicePerformanceItem[];
+  technicianPerformance: AdisBiTechnicianPerformanceItem[];
+  customerAnalytics: {
+    totalCustomers: number;
+    repeatCustomers: number;
+    newCustomersInMonth: number;
+    repeatRatePct: number;
+    topCustomersByLtv: AdisBiTopCustomerItem[];
+  };
+  bookingConversion: {
+    totalOrders: number;
+    completedOrders: number;
+    cancelledOrders: number;
+    completionRatePct: number;
+    cancellationRatePct: number;
+    byLeadSource: AdisBiLeadConversionItem[];
+  };
+  operationalPerformance: {
+    pendingUnassignedCount: number;
+    activeInProgressCount: number;
+    overdueScheduledCount: number;
+    fieldReportCompliancePct: number;
+  };
+  reconciliation: {
+    reconciled: boolean;
+    orderLedgerMismatches: number;
+    cashPlusReceivableDiffIdr: number;
+    categorySumDiffIdr: number;
+    ledgerNetCashIdr: number;
+    ordersNetPaidIdr: number;
+    checks: AdisBiReconciliationCheck[];
+  };
+}
+
 
 

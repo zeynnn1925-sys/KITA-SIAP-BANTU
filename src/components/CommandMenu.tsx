@@ -174,6 +174,17 @@ export function CommandMenu({
         },
       },
       {
+        id: 'nav-sentinel',
+        group: 'Navigasi',
+        title: 'Buka KSB Sentinel (Security & Self-Healing)',
+        subtitle: 'Insiden, peringatan keamanan, kill switch, & persetujuan remediasi',
+        icon: ClipboardList,
+        onSelect: () => {
+          onClose();
+          onNavigateTab('sentinel');
+        },
+      },
+      {
         id: 'nav-audit',
         group: 'Navigasi',
         title: 'Buka Audit Database & Data Contract (ADIS)',

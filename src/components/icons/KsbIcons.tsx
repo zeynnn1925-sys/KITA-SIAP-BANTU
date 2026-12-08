@@ -165,6 +165,21 @@ export function NavModuleIcon({
         </svg>
       );
 
+    case 'sentinel':
+      return (
+        <svg {...baseProps}>
+          <path
+            d="M12 2.8L19.5 6V11.8C19.5 16.4 16.3 19.9 12 21.4C7.7 19.9 4.5 16.4 4.5 11.8V6L12 2.8Z"
+            fill={fillYellow}
+            stroke={ink}
+            strokeWidth="1.85"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="11.5" r="3.4" fill={fillPink} stroke={ink} strokeWidth="1.6" />
+          <path d="M12 7.5V8.3M12 14.7V15.5M8 11.5H8.8M15.2 11.5H16" stroke={ink} strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      );
+
     case 'settings':
       return (
         <svg {...baseProps}>

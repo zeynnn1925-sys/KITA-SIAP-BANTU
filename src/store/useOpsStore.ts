@@ -160,6 +160,7 @@ export interface UpsertTechnicianInput {
 export function useOpsStore() {
   // Security: Admin auth relies strictly on HttpOnly session cookie (zero tokens/passcodes in storage)
   const [authState, setAuthState] = useState<AdminAuthState>('loading');
+  const [requiresBootstrapToken, setRequiresBootstrapToken] = useState<boolean>(false);
   const [authConnectionError, setAuthConnectionError] = useState<boolean>(false);
 
   const [orders, setOrders] = useState<ServiceOrder[]>([]);
@@ -169,7 +170,7 @@ export function useOpsStore() {
   const [technicians, setTechnicians] = useState<Technician[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEventRecord[]>([]);
   const [adisReport, setAdisReport] = useState<AdisAuditReport | null>(null);
-  const [storageMode, setStorageMode] = useState<'sqlite' | 'local'>('sqlite');
+  const [storageMode] = useState<'sqlite' | 'local'>('sqlite');
   const [settings, setSettings] = useState<SystemSettings>({
     publicBaseUrl: '',
     embedAllowedOrigins: '',
@@ -178,30 +179,70 @@ export function useOpsStore() {
   const [incomingOrderAlert, setIncomingOrderAlert] =
     useState<IncomingOrderAlert | null>(null);
 
+  const ordersRef = useRef<ServiceOrder[]>([]);
+  const tariffsRef = useRef<ServiceTariffCategory[]>(tariffs);
+  const techniciansRef = useRef<Technician[]>([]);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+
   const seenBaruMasukIdsRef = useRef<Set<string> | null>(null);
   const sseConnectedRef = useRef(false);
 
-  const clearAdminSessionState = useCallback((nextAuthState: AdminAuthState = 'locked') => {
-    setAuthState(nextAuthState);
-    setOrders([]);
-    setTechnicians([]);
-    setAuditEvents([]);
-    setAdisReport(null);
-    setSettings({ publicBaseUrl: '', embedAllowedOrigins: '' });
-    setSheetsMirror(null);
-    setIncomingOrderAlert(null);
-    seenBaruMasukIdsRef.current = null;
-    sseConnectedRef.current = false;
-  }, []);
+  const setOrdersSynced = useCallback(
+    (updater: ServiceOrder[] | ((prev: ServiceOrder[]) => ServiceOrder[])) => {
+      const next =
+        typeof updater === 'function' ? updater(ordersRef.current) : updater;
+      ordersRef.current = next;
+      setOrders(next);
+    },
+    []
+  );
 
-  const persistTariffsCache = useCallback((next: ServiceTariffCategory[]) => {
-    setTariffs(next);
-    try {
-      localStorage.setItem(TARIFFS_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // ignore quota errors
-    }
-  }, []);
+  const setTechniciansSynced = useCallback(
+    (updater: Technician[] | ((prev: Technician[]) => Technician[])) => {
+      const next =
+        typeof updater === 'function'
+          ? updater(techniciansRef.current)
+          : updater;
+      techniciansRef.current = next;
+      setTechnicians(next);
+    },
+    []
+  );
+
+  const persistTariffsCache = useCallback(
+    (
+      updater:
+        | ServiceTariffCategory[]
+        | ((prev: ServiceTariffCategory[]) => ServiceTariffCategory[])
+    ) => {
+      const next =
+        typeof updater === 'function' ? updater(tariffsRef.current) : updater;
+      tariffsRef.current = next;
+      setTariffs(next);
+      try {
+        localStorage.setItem(TARIFFS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+    },
+    []
+  );
+
+  const clearAdminSessionState = useCallback(
+    (nextAuthState: AdminAuthState = 'locked') => {
+      setAuthState(nextAuthState);
+      setOrdersSynced([]);
+      setTechniciansSynced([]);
+      setAuditEvents([]);
+      setAdisReport(null);
+      setSettings({ publicBaseUrl: '', embedAllowedOrigins: '' });
+      setSheetsMirror(null);
+      setIncomingOrderAlert(null);
+      seenBaruMasukIdsRef.current = null;
+      sseConnectedRef.current = false;
+    },
+    [setOrdersSynced, setTechniciansSynced]
+  );
 
   const isInIframe = useCallback((): string => {
     try {
@@ -266,7 +307,7 @@ export function useOpsStore() {
               .map((o) => o.id)
           );
         }
-        setOrders(normalizedOrders);
+        setOrdersSynced(normalizedOrders);
       }
       if (Array.isArray(data.tariffs) && data.tariffs.length >= 1) {
         persistTariffsCache(
@@ -276,7 +317,7 @@ export function useOpsStore() {
         );
       }
       if (Array.isArray(data.technicians)) {
-        setTechnicians(data.technicians);
+        setTechniciansSynced(data.technicians);
       }
       if (Array.isArray(data.auditEvents)) {
         setAuditEvents(data.auditEvents);
@@ -286,6 +327,7 @@ export function useOpsStore() {
       }
       if (data.settings && typeof data.settings === 'object') {
         setSettings({
+          ...(data.settings as SystemSettings),
           publicBaseUrl: String(data.settings.publicBaseUrl ?? ''),
           embedAllowedOrigins: String(data.settings.embedAllowedOrigins ?? ''),
         });
@@ -293,13 +335,11 @@ export function useOpsStore() {
       if (data.sheetsMirror && typeof data.sheetsMirror === 'object') {
         setSheetsMirror(data.sheetsMirror as SheetsMirrorStatus);
       }
-      setStorageMode('sqlite');
       return true;
     } catch {
-      setStorageMode('local');
       return false;
     }
-  }, [authFetch, persistTariffsCache]);
+  }, [authFetch, persistTariffsCache, setOrdersSynced, setTechniciansSynced]);
 
   const fetchAuthStatus = useCallback(async () => {
     setAuthConnectionError(false);
@@ -313,17 +353,20 @@ export function useOpsStore() {
         return;
       }
       const data = await res.json();
+      setRequiresBootstrapToken(Boolean(data.requiresBootstrapToken));
       if (data.needsSetup) {
         clearAdminSessionState('needs_setup');
       } else if (data.authenticated) {
         setAuthState('authenticated');
-        await fetchBootstrap();
+        const loaded = await fetchBootstrap();
+        if (!loaded) {
+          setAuthConnectionError(true);
+        }
       } else {
         clearAdminSessionState('locked');
       }
     } catch {
       setAuthConnectionError(true);
-      setStorageMode('local');
       setAuthState('locked');
     }
   }, [clearAdminSessionState, fetchBootstrap]);
@@ -437,7 +480,8 @@ export function useOpsStore() {
   const setupAdminPasscode = useCallback(
     async (
       passcode: string,
-      remember = false
+      remember = false,
+      bootstrapToken?: string
     ): Promise<{ ok: boolean; error?: string }> => {
       try {
         setAuthConnectionError(false);
@@ -447,9 +491,10 @@ export function useOpsStore() {
             'Content-Type': 'application/json',
             'X-Requested-With': 'KSB-CRM',
             'X-KSB-Embedded': isInIframe(),
+            ...(bootstrapToken ? { 'X-KSB-Bootstrap-Token': bootstrapToken } : {}),
           },
           credentials: 'same-origin',
-          body: JSON.stringify({ passcode, remember }),
+          body: JSON.stringify({ passcode, remember, bootstrapToken }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -592,6 +637,7 @@ export function useOpsStore() {
           };
         }
         const saved: SystemSettings = {
+          ...(data.settings && typeof data.settings === 'object' ? data.settings : next),
           publicBaseUrl: String(data.settings?.publicBaseUrl ?? next.publicBaseUrl ?? ''),
           embedAllowedOrigins: String(
             data.settings?.embedAllowedOrigins ?? next.embedAllowedOrigins ?? ''
@@ -627,6 +673,11 @@ export function useOpsStore() {
     status?: SheetsMirrorStatus;
     error?: string;
   }> => {
+    const opKey = 'sheets-mirror-resync';
+    if (inFlightKeysRef.current.has(opKey)) {
+      return { ok: false, error: 'Sinkronisasi sedang berlangsung.' };
+    }
+    inFlightKeysRef.current.add(opKey);
     try {
       const res = await authFetch('/api/admin/sheets-mirror/resync', {
         method: 'POST',
@@ -644,6 +695,45 @@ export function useOpsStore() {
       return { ok: true, status: data.status as SheetsMirrorStatus };
     } catch {
       return { ok: false, error: 'Gagal menghubungi server.' };
+    } finally {
+      inFlightKeysRef.current.delete(opKey);
+    }
+  }, [authFetch]);
+
+  const retryFailedSheetsMirror = useCallback(async (): Promise<{
+    ok: boolean;
+    requeuedCount?: number;
+    status?: SheetsMirrorStatus;
+    error?: string;
+  }> => {
+    const opKey = 'sheets-mirror-retry-failed';
+    if (inFlightKeysRef.current.has(opKey)) {
+      return { ok: false, error: 'Pemrosesan ulang sedang berlangsung.' };
+    }
+    inFlightKeysRef.current.add(opKey);
+    try {
+      const res = await authFetch('/api/admin/sheets-mirror/retry-failed', {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data?.error || 'Gagal memproses ulang antrean mirror yang gagal.',
+        };
+      }
+      if (data?.status) {
+        setSheetsMirror(data.status as SheetsMirrorStatus);
+      }
+      return {
+        ok: true,
+        requeuedCount: Number(data?.requeuedCount ?? 0),
+        status: data.status as SheetsMirrorStatus,
+      };
+    } catch {
+      return { ok: false, error: 'Gagal menghubungi server.' };
+    } finally {
+      inFlightKeysRef.current.delete(opKey);
     }
   }, [authFetch]);
 
@@ -652,6 +742,11 @@ export function useOpsStore() {
     deletedCount?: number;
     error?: string;
   }> => {
+    const opKey = 'clear-test-orders';
+    if (inFlightKeysRef.current.has(opKey)) {
+      return { ok: false, error: 'Pembersihan data uji sedang berjalan.' };
+    }
+    inFlightKeysRef.current.add(opKey);
     try {
       const res = await authFetch('/api/admin/orders/test-orders', {
         method: 'DELETE',
@@ -663,14 +758,16 @@ export function useOpsStore() {
           error: data?.error || 'Gagal membersihkan data uji.',
         };
       }
-      setOrders((prev) => prev.filter((o) => !o.isTest));
+      setOrdersSynced((prev) => prev.filter((o) => !o.isTest));
       if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
       if (data.adisReport) setAdisReport(data.adisReport);
       return { ok: true, deletedCount: Number(data.deletedCount ?? 0) };
     } catch {
       return { ok: false, error: 'Gagal menghubungi server.' };
+    } finally {
+      inFlightKeysRef.current.delete(opKey);
     }
-  }, [authFetch]);
+  }, [authFetch, setOrdersSynced]);
 
   const dismissIncomingOrderAlert = useCallback(() => {
     setIncomingOrderAlert(null);
@@ -716,61 +813,94 @@ export function useOpsStore() {
 
   const upsertOrder = useCallback(
     async (input: UpsertOrderInput): Promise<ServiceOrder> => {
-      const res = await authFetch('/api/admin/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      });
-
-      if (res.status === 401) {
-        throw new Error('Sesi admin terkunci. Silakan masuk kembali.');
+      const opKey = `order-upsert:${input.id || 'new'}`;
+      if (inFlightKeysRef.current.has(opKey)) {
+        throw new Error('Permintaan penyimpanan order sedang diproses.');
       }
+      inFlightKeysRef.current.add(opKey);
+      try {
+        const res = await authFetch('/api/admin/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || 'Gagal menyimpan order ke server.');
-      }
+        if (res.status === 401) {
+          throw new Error('Sesi admin terkunci. Silakan masuk kembali.');
+        }
 
-      const savedOrder = normalizeOrderDefaults(data.order as ServiceOrder);
-      if (input.id) {
-        setOrders((prev) =>
-          prev.map((o) => (o.id === input.id ? savedOrder : o))
-        );
-      } else {
-        setOrders((prev) => [savedOrder, ...prev]);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Gagal menyimpan order ke server.');
+        }
+
+        const savedOrder = normalizeOrderDefaults(data.order as ServiceOrder);
+        if (input.id) {
+          setOrdersSynced((prev) =>
+            prev.map((o) => (o.id === input.id ? savedOrder : o))
+          );
+        } else {
+          setOrdersSynced((prev) => [savedOrder, ...prev]);
+        }
+        if (Array.isArray(data.tariffs)) persistTariffsCache(data.tariffs);
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+        return savedOrder;
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
-      if (Array.isArray(data.tariffs)) persistTariffsCache(data.tariffs);
-      if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-      if (data.adisReport) setAdisReport(data.adisReport);
-      setStorageMode('sqlite');
-      return savedOrder;
     },
-    [authFetch, persistTariffsCache]
+    [authFetch, persistTariffsCache, setOrdersSynced]
   );
 
   const updateOrderStatus = useCallback(
     async (orderId: string, status: OrderStatus) => {
+      const opKey = `order-status:${orderId}`;
+      if (inFlightKeysRef.current.has(opKey)) return;
+      inFlightKeysRef.current.add(opKey);
+
+      const snapshot = ordersRef.current;
       const nowISO = new Date().toISOString();
-      setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, status, updatedAt: nowISO } : o))
+      setOrdersSynced((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, status, updatedAt: nowISO } : o
+        )
       );
+
       try {
-        const res = await authFetch(`/api/admin/orders/${encodeURIComponent(orderId)}/status`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-          if (data.adisReport) setAdisReport(data.adisReport);
-          await fetchBootstrap();
+        const res = await authFetch(
+          `/api/admin/orders/${encodeURIComponent(orderId)}/status`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status }),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setOrdersSynced(snapshot);
+          throw new Error(
+            data?.error || 'Gagal memperbarui status order di server.'
+          );
         }
-      } catch {
-        // ignore offline
+        if (data.order) {
+          const updatedOrder = normalizeOrderDefaults(data.order as ServiceOrder);
+          setOrdersSynced((prev) =>
+            prev.map((o) => (o.id === orderId ? updatedOrder : o))
+          );
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+      } catch (err) {
+        setOrdersSynced(snapshot);
+        throw err instanceof Error
+          ? err
+          : new Error('Gagal terhubung ke server untuk mengubah status.');
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
     },
-    [authFetch, fetchBootstrap]
+    [authFetch, setOrdersSynced]
   );
 
   const updateOrderPayment = useCallback(
@@ -780,8 +910,13 @@ export function useOpsStore() {
       paymentMethod: PaymentMethod,
       paidAmount?: number
     ) => {
+      const opKey = `order-payment:${orderId}`;
+      if (inFlightKeysRef.current.has(opKey)) return;
+      inFlightKeysRef.current.add(opKey);
+
+      const snapshot = ordersRef.current;
       const nowISO = new Date().toISOString();
-      setOrders((prev) =>
+      setOrdersSynced((prev) =>
         prev.map((o) => {
           if (o.id !== orderId) return o;
           const nextPaid =
@@ -789,7 +924,10 @@ export function useOpsStore() {
               ? o.totalPrice
               : paymentStatus === 'Belum Bayar'
                 ? 0
-                : Math.min(o.totalPrice, Math.max(0, Math.round(paidAmount ?? o.paidAmount)));
+                : Math.min(
+                    o.totalPrice,
+                    Math.max(0, Math.round(paidAmount ?? o.paidAmount))
+                  );
           return {
             ...o,
             paymentStatus,
@@ -799,26 +937,47 @@ export function useOpsStore() {
           };
         })
       );
+
       try {
-        const res = await authFetch(`/api/admin/orders/${encodeURIComponent(orderId)}/payment`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paymentStatus, paymentMethod, paidAmount }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-          if (data.adisReport) setAdisReport(data.adisReport);
+        const res = await authFetch(
+          `/api/admin/orders/${encodeURIComponent(orderId)}/payment`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paymentStatus, paymentMethod, paidAmount }),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setOrdersSynced(snapshot);
+          throw new Error(
+            data?.error || 'Gagal memperbarui status pembayaran di server.'
+          );
         }
-      } catch {
-        // ignore offline
+        if (data.order) {
+          const updatedOrder = normalizeOrderDefaults(data.order as ServiceOrder);
+          setOrdersSynced((prev) =>
+            prev.map((o) => (o.id === orderId ? updatedOrder : o))
+          );
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+      } catch (err) {
+        setOrdersSynced(snapshot);
+        throw err instanceof Error
+          ? err
+          : new Error('Gagal terhubung ke server untuk memperbarui pembayaran.');
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
     },
-    [authFetch]
+    [authFetch, setOrdersSynced]
   );
 
   const rotateOrderTechToken = useCallback(
-    async (orderId: string): Promise<{ ok: boolean; techPortalToken?: string; error?: string }> => {
+    async (
+      orderId: string
+    ): Promise<{ ok: boolean; techPortalToken?: string; error?: string }> => {
       try {
         const res = await authFetch(
           `/api/admin/orders/${encodeURIComponent(orderId)}/rotate-tech-token`,
@@ -826,12 +985,17 @@ export function useOpsStore() {
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          return { ok: false, error: data?.error || 'Gagal memperbarui tautan teknisi.' };
+          return {
+            ok: false,
+            error: data?.error || 'Gagal memperbarui tautan teknisi.',
+          };
         }
         const nextToken = String(data.techPortalToken ?? '');
-        setOrders((prev) =>
+        setOrdersSynced((prev) =>
           prev.map((o) =>
-            o.id === orderId ? { ...o, techPortalToken: nextToken || undefined } : o
+            o.id === orderId
+              ? { ...o, techPortalToken: nextToken || undefined }
+              : o
           )
         );
         return { ok: true, techPortalToken: nextToken };
@@ -839,7 +1003,7 @@ export function useOpsStore() {
         return { ok: false, error: 'Gagal menghubungi server.' };
       }
     },
-    [authFetch]
+    [authFetch, setOrdersSynced]
   );
 
   const revokeOrderTechToken = useCallback(
@@ -851,9 +1015,12 @@ export function useOpsStore() {
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          return { ok: false, error: data?.error || 'Gagal mencabut tautan teknisi.' };
+          return {
+            ok: false,
+            error: data?.error || 'Gagal mencabut tautan teknisi.',
+          };
         }
-        setOrders((prev) =>
+        setOrdersSynced((prev) =>
           prev.map((o) =>
             o.id === orderId ? { ...o, techPortalToken: undefined } : o
           )
@@ -863,154 +1030,251 @@ export function useOpsStore() {
         return { ok: false, error: 'Gagal menghubungi server.' };
       }
     },
-    [authFetch]
+    [authFetch, setOrdersSynced]
   );
 
   const deleteOrder = useCallback(
     async (orderId: string) => {
-      setOrders((prev) => prev.filter((o) => o.id !== orderId));
+      const opKey = `order-delete:${orderId}`;
+      if (inFlightKeysRef.current.has(opKey)) return;
+      inFlightKeysRef.current.add(opKey);
+
+      const snapshot = ordersRef.current;
+      setOrdersSynced((prev) => prev.filter((o) => o.id !== orderId));
+
       try {
-        const res = await authFetch(`/api/admin/orders/${encodeURIComponent(orderId)}`, {
-          method: 'DELETE',
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-          if (data.adisReport) setAdisReport(data.adisReport);
+        const res = await authFetch(
+          `/api/admin/orders/${encodeURIComponent(orderId)}`,
+          {
+            method: 'DELETE',
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setOrdersSynced(snapshot);
+          throw new Error(data?.error || 'Gagal menghapus order dari server.');
         }
-      } catch {
-        // ignore offline
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+      } catch (err) {
+        setOrdersSynced(snapshot);
+        throw err instanceof Error
+          ? err
+          : new Error('Gagal terhubung ke server untuk menghapus order.');
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
     },
-    [authFetch]
+    [authFetch, setOrdersSynced]
   );
 
   const upsertTechnician = useCallback(
     async (input: UpsertTechnicianInput): Promise<Technician> => {
-      const res = await authFetch('/api/admin/technicians', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || 'Gagal menyimpan data teknisi.');
+      const opKey = `tech-upsert:${input.id || 'new'}`;
+      if (inFlightKeysRef.current.has(opKey)) {
+        throw new Error('Permintaan penyimpanan data teknisi sedang diproses.');
       }
-      if (Array.isArray(data.technicians)) setTechnicians(data.technicians);
-      if (Array.isArray(data.orders)) {
-        setOrders(data.orders.map(normalizeOrderDefaults));
+      inFlightKeysRef.current.add(opKey);
+      try {
+        const res = await authFetch('/api/admin/technicians', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Gagal menyimpan data teknisi.');
+        }
+        if (Array.isArray(data.technicians)) {
+          setTechniciansSynced(data.technicians);
+        }
+        if (Array.isArray(data.orders)) {
+          setOrdersSynced(data.orders.map(normalizeOrderDefaults));
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+        return data.technician as Technician;
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
-      if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-      if (data.adisReport) setAdisReport(data.adisReport);
-      return data.technician as Technician;
     },
-    [authFetch]
+    [authFetch, setOrdersSynced, setTechniciansSynced]
   );
 
   const toggleTechnicianActive = useCallback(
     async (techId: string, isActive: boolean) => {
+      const opKey = `tech-toggle:${techId}`;
+      if (inFlightKeysRef.current.has(opKey)) return;
+      inFlightKeysRef.current.add(opKey);
+
+      const snapshot = techniciansRef.current;
       const nowISO = new Date().toISOString();
-      setTechnicians((prev) =>
+      setTechniciansSynced((prev) =>
         prev.map((t) =>
           t.id === techId ? { ...t, isActive, updatedAt: nowISO } : t
         )
       );
+
       try {
-        const res = await authFetch(`/api/admin/technicians/${encodeURIComponent(techId)}/toggle`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ isActive }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.technicians)) setTechnicians(data.technicians);
-          if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-          if (data.adisReport) setAdisReport(data.adisReport);
+        const res = await authFetch(
+          `/api/admin/technicians/${encodeURIComponent(techId)}/toggle`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ isActive }),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setTechniciansSynced(snapshot);
+          throw new Error(
+            data?.error || 'Gagal mengubah status keaktifan teknisi.'
+          );
         }
-      } catch {
-        // ignore offline
+        if (Array.isArray(data.technicians)) {
+          setTechniciansSynced(data.technicians);
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+      } catch (err) {
+        setTechniciansSynced(snapshot);
+        throw err instanceof Error
+          ? err
+          : new Error('Gagal terhubung ke server.');
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
     },
-    [authFetch]
+    [authFetch, setTechniciansSynced]
   );
 
   const deleteTechnician = useCallback(
     async (techId: string) => {
-      setTechnicians((prev) => prev.filter((t) => t.id !== techId));
-      setOrders((prev) =>
+      const opKey = `tech-delete:${techId}`;
+      if (inFlightKeysRef.current.has(opKey)) return;
+      inFlightKeysRef.current.add(opKey);
+
+      const techSnapshot = techniciansRef.current;
+      const ordersSnapshot = ordersRef.current;
+      setTechniciansSynced((prev) => prev.filter((t) => t.id !== techId));
+      setOrdersSynced((prev) =>
         prev.map((o) =>
           o.technicianId === techId ? { ...o, technicianId: null } : o
         )
       );
+
       try {
-        const res = await authFetch(`/api/admin/technicians/${encodeURIComponent(techId)}`, {
-          method: 'DELETE',
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.technicians)) setTechnicians(data.technicians);
-          if (Array.isArray(data.orders)) {
-            setOrders(data.orders.map(normalizeOrderDefaults));
+        const res = await authFetch(
+          `/api/admin/technicians/${encodeURIComponent(techId)}`,
+          {
+            method: 'DELETE',
           }
-          if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-          if (data.adisReport) setAdisReport(data.adisReport);
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setTechniciansSynced(techSnapshot);
+          setOrdersSynced(ordersSnapshot);
+          throw new Error(data?.error || 'Gagal menghapus data teknisi.');
         }
-      } catch {
-        // ignore offline
+        if (Array.isArray(data.technicians)) {
+          setTechniciansSynced(data.technicians);
+        }
+        if (Array.isArray(data.orders)) {
+          setOrdersSynced(data.orders.map(normalizeOrderDefaults));
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+      } catch (err) {
+        setTechniciansSynced(techSnapshot);
+        setOrdersSynced(ordersSnapshot);
+        throw err instanceof Error
+          ? err
+          : new Error('Gagal terhubung ke server.');
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
     },
-    [authFetch]
+    [authFetch, setOrdersSynced, setTechniciansSynced]
   );
 
   const updateCategoryTariff = useCallback(
     async (updated: ServiceTariffCategory) => {
-      persistTariffsCache(tariffs.map((t) => (t.id === updated.id ? updated : t)));
+      const opKey = `tariff-update:${updated.id}`;
+      if (inFlightKeysRef.current.has(opKey)) return;
+      inFlightKeysRef.current.add(opKey);
+
+      const snapshot = tariffsRef.current;
+      persistTariffsCache((prev) =>
+        prev.map((t) => (t.id === updated.id ? updated : t))
+      );
+
       try {
-        const res = await authFetch(`/api/admin/tariffs/${encodeURIComponent(updated.id)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updated),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.tariffs)) {
-            persistTariffsCache(
-              data.tariffs.map((t: ServiceTariffCategory, idx: number) =>
-                normalizeTariffDefaults(t, idx)
-              )
-            );
+        const res = await authFetch(
+          `/api/admin/tariffs/${encodeURIComponent(updated.id)}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updated),
           }
-          if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-          if (data.adisReport) setAdisReport(data.adisReport);
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          persistTariffsCache(snapshot);
+          throw new Error(
+            data?.error || 'Gagal menyimpan perubahan master tarif.'
+          );
         }
-      } catch {
-        // ignore offline
+        if (Array.isArray(data.tariffs)) {
+          persistTariffsCache(
+            data.tariffs.map((t: ServiceTariffCategory, idx: number) =>
+              normalizeTariffDefaults(t, idx)
+            )
+          );
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+      } catch (err) {
+        persistTariffsCache(snapshot);
+        throw err instanceof Error
+          ? err
+          : new Error('Gagal terhubung ke server saat menyimpan tarif.');
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
     },
-    [authFetch, tariffs, persistTariffsCache]
+    [authFetch, persistTariffsCache]
   );
 
   const createCategoryTariff = useCallback(
     async (input: CreateCategoryInput): Promise<ServiceTariffCategory> => {
-      const res = await authFetch('/api/admin/tariffs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || 'Gagal menambah kategori jasa baru.');
+      const opKey = 'tariff-create';
+      if (inFlightKeysRef.current.has(opKey)) {
+        throw new Error('Permintaan pembuatan kategori jasa sedang diproses.');
       }
-      if (Array.isArray(data.tariffs)) {
-        persistTariffsCache(
-          data.tariffs.map((t: ServiceTariffCategory, idx: number) =>
-            normalizeTariffDefaults(t, idx)
-          )
-        );
+      inFlightKeysRef.current.add(opKey);
+      try {
+        const res = await authFetch('/api/admin/tariffs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Gagal menambah kategori jasa baru.');
+        }
+        if (Array.isArray(data.tariffs)) {
+          persistTariffsCache(
+            data.tariffs.map((t: ServiceTariffCategory, idx: number) =>
+              normalizeTariffDefaults(t, idx)
+            )
+          );
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+        return data.category as ServiceTariffCategory;
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
       }
-      if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-      if (data.adisReport) setAdisReport(data.adisReport);
-      return data.category as ServiceTariffCategory;
     },
     [authFetch, persistTariffsCache]
   );
@@ -1021,17 +1285,59 @@ export function useOpsStore() {
       isActive: boolean,
       deleteIfUnused = false
     ): Promise<{ deleted: boolean; isActive: boolean }> => {
-      const res = await authFetch(
-        `/api/admin/tariffs/${encodeURIComponent(categoryId)}/archive`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ isActive, deleteIfUnused }),
+      const opKey = `tariff-archive:${categoryId}`;
+      if (inFlightKeysRef.current.has(opKey)) {
+        throw new Error('Permintaan perubahan status kategori sedang diproses.');
+      }
+      inFlightKeysRef.current.add(opKey);
+      try {
+        const res = await authFetch(
+          `/api/admin/tariffs/${encodeURIComponent(categoryId)}/archive`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ isActive, deleteIfUnused }),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Gagal mengubah status layanan.');
         }
-      );
+        if (Array.isArray(data.tariffs)) {
+          persistTariffsCache(
+            data.tariffs.map((t: ServiceTariffCategory, idx: number) =>
+              normalizeTariffDefaults(t, idx)
+            )
+          );
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+        return {
+          deleted: Boolean(data.deleted),
+          isActive: Boolean(data.isActive),
+        };
+      } finally {
+        inFlightKeysRef.current.delete(opKey);
+      }
+    },
+    [authFetch, persistTariffsCache]
+  );
+
+  const resetTariffsToDefault = useCallback(async () => {
+    const opKey = 'tariff-reset';
+    if (inFlightKeysRef.current.has(opKey)) return;
+    inFlightKeysRef.current.add(opKey);
+    const snapshot = tariffsRef.current;
+    try {
+      const res = await authFetch('/api/admin/tariffs/reset', {
+        method: 'POST',
+      });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data?.error || 'Gagal mengubah status layanan.');
+        persistTariffsCache(snapshot);
+        throw new Error(
+          data?.error || 'Gagal mengembalikan master tarif ke default.'
+        );
       }
       if (Array.isArray(data.tariffs)) {
         persistTariffsCache(
@@ -1042,25 +1348,13 @@ export function useOpsStore() {
       }
       if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
       if (data.adisReport) setAdisReport(data.adisReport);
-      return {
-        deleted: Boolean(data.deleted),
-        isActive: Boolean(data.isActive),
-      };
-    },
-    [authFetch, persistTariffsCache]
-  );
-
-  const resetTariffsToDefault = useCallback(async () => {
-    try {
-      const res = await authFetch('/api/admin/tariffs/reset', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.tariffs)) persistTariffsCache(data.tariffs);
-        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-        if (data.adisReport) setAdisReport(data.adisReport);
-      }
-    } catch {
-      // ignore offline
+    } catch (err) {
+      persistTariffsCache(snapshot);
+      throw err instanceof Error
+        ? err
+        : new Error('Gagal terhubung ke server saat reset tarif.');
+    } finally {
+      inFlightKeysRef.current.delete(opKey);
     }
   }, [authFetch, persistTariffsCache]);
 
@@ -1130,6 +1424,7 @@ export function useOpsStore() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            version: parsed.version,
             orders: parsed.orders,
             tariffs: parsed.tariffs,
             technicians: parsed.technicians,
@@ -1138,10 +1433,12 @@ export function useOpsStore() {
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.orders)) {
-            setOrders(data.orders.map(normalizeOrderDefaults));
+            setOrdersSynced(data.orders.map(normalizeOrderDefaults));
           }
           if (Array.isArray(data.tariffs)) persistTariffsCache(data.tariffs);
-          if (Array.isArray(data.technicians)) setTechnicians(data.technicians);
+          if (Array.isArray(data.technicians)) {
+            setTechniciansSynced(data.technicians);
+          }
           if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
           if (data.adisReport) setAdisReport(data.adisReport);
           return {
@@ -1158,26 +1455,86 @@ export function useOpsStore() {
         return { ok: false, message: 'Gagal membaca file JSON. Pastikan format valid.' };
       }
     },
-    [authFetch, persistTariffsCache]
+    [authFetch, persistTariffsCache, setOrdersSynced, setTechniciansSynced]
+  );
+
+  const importSheetsOrders = useCallback(
+    async (
+      importedOrders: ServiceOrder[]
+    ): Promise<{
+      ok: boolean;
+      insertedCount?: number;
+      updatedCount?: number;
+      skippedCount?: number;
+      message: string;
+    }> => {
+      try {
+        const res = await authFetch('/api/admin/sheets/import-orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orders: importedOrders }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return {
+            ok: false,
+            message: data?.error || 'Gagal menggabungkan data dari Google Sheets.',
+          };
+        }
+        if (Array.isArray(data.orders)) {
+          setOrdersSynced(data.orders.map(normalizeOrderDefaults));
+        }
+        if (Array.isArray(data.tariffs)) persistTariffsCache(data.tariffs);
+        if (Array.isArray(data.technicians)) {
+          setTechniciansSynced(data.technicians);
+        }
+        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+        if (data.adisReport) setAdisReport(data.adisReport);
+        return {
+          ok: true,
+          insertedCount: Number(data.insertedCount ?? 0),
+          updatedCount: Number(data.updatedCount ?? 0),
+          skippedCount: Number(data.skippedCount ?? 0),
+          message: `Merge Sheets selesai: ${data.insertedCount ?? 0} order baru, ${data.updatedCount ?? 0} diperbarui.`,
+        };
+      } catch {
+        return { ok: false, message: 'Gagal menghubungi server untuk impor Google Sheets.' };
+      }
+    },
+    [authFetch, persistTariffsCache, setOrdersSynced, setTechniciansSynced]
   );
 
   const resetSampleData = useCallback(async () => {
+    const opKey = 'reset-sample-data';
+    if (inFlightKeysRef.current.has(opKey)) return;
+    inFlightKeysRef.current.add(opKey);
+    const prevOrders = ordersRef.current;
+    const prevTechs = techniciansRef.current;
+    const prevTariffs = tariffsRef.current;
     try {
       const res = await authFetch('/api/admin/reset-sample', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.orders)) {
-          setOrders(data.orders.map(normalizeOrderDefaults));
-        }
-        if (Array.isArray(data.tariffs)) persistTariffsCache(data.tariffs);
-        if (Array.isArray(data.technicians)) setTechnicians(data.technicians);
-        if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
-        if (data.adisReport) setAdisReport(data.adisReport);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Gagal mengosongkan data sampel.');
       }
-    } catch {
-      // ignore offline
+      if (Array.isArray(data.orders)) {
+        setOrdersSynced(data.orders.map(normalizeOrderDefaults));
+      }
+      if (Array.isArray(data.tariffs)) persistTariffsCache(data.tariffs);
+      if (Array.isArray(data.technicians)) setTechniciansSynced(data.technicians);
+      if (Array.isArray(data.auditEvents)) setAuditEvents(data.auditEvents);
+      if (data.adisReport) setAdisReport(data.adisReport);
+    } catch (err) {
+      setOrdersSynced(prevOrders);
+      setTechniciansSynced(prevTechs);
+      persistTariffsCache(prevTariffs);
+      throw err instanceof Error
+        ? err
+        : new Error('Gagal terhubung ke server saat reset data.');
+    } finally {
+      inFlightKeysRef.current.delete(opKey);
     }
-  }, [authFetch, persistTariffsCache]);
+  }, [authFetch, persistTariffsCache, setOrdersSynced, setTechniciansSynced]);
 
   const todayISO = toLocalDateISO();
 
@@ -1193,6 +1550,7 @@ export function useOpsStore() {
 
   return {
     authState,
+    requiresBootstrapToken,
     authConnectionError,
     orders,
     tariffs,
@@ -1215,6 +1573,7 @@ export function useOpsStore() {
     updateSettings,
     refreshSheetsMirrorStatus,
     resyncSheetsMirror,
+    retryFailedSheetsMirror,
     clearTestOrders,
     dismissIncomingOrderAlert,
     simulateWebhookLead,
@@ -1236,6 +1595,7 @@ export function useOpsStore() {
     runServerBackup,
     downloadServerBackup,
     importBackupData,
+    importSheetsOrders,
     resetSampleData,
   };
 }

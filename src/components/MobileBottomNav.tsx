@@ -29,6 +29,7 @@ export function MobileBottomNav({
     activeTab === 'tariffs' ||
     activeTab === 'channels' ||
     activeTab === 'sheets' ||
+    activeTab === 'sentinel' ||
     activeTab === 'audit' ||
     activeTab === 'settings';
 
@@ -243,6 +244,12 @@ export function MobileBottomNav({
                   title: 'Google Sheets & Drive Sync',
                   desc: 'Sinkronisasi dua arah dengan Google Sheets',
                   accent: 'bg-[var(--memphis-cream)]',
+                },
+                {
+                  id: 'sentinel' as ActiveTab,
+                  title: 'KSB Sentinel (Security & SRE)',
+                  desc: 'Insiden, peringatan keamanan, persetujuan, & kill switch',
+                  accent: 'bg-[var(--memphis-pink)]',
                 },
                 {
                   id: 'audit' as ActiveTab,

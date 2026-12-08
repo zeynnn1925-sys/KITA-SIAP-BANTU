@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { AppErrorBoundary } from '../components/AppErrorBoundary';
 import { PublicPortalView } from '../components/PublicPortalView';
+import { installGlobalErrorTelemetry } from '../lib/sentinelClient';
 import '../index.css';
 import type { PublicPortalMode } from '../types';
+
+installGlobalErrorTelemetry('public');
 
 function readPublicModeFromPath(): PublicPortalMode {
   if (typeof window === 'undefined') return 'bio';
@@ -49,4 +53,8 @@ function PublicApp() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<PublicApp />);
+createRoot(document.getElementById('root')!).render(
+  <AppErrorBoundary portalName="public">
+    <PublicApp />
+  </AppErrorBoundary>
+);

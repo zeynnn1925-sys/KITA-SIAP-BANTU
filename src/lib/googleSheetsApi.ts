@@ -11,7 +11,22 @@ import {
   type ServiceOrder,
   type ServiceTariffCategory,
 } from '../types.ts';
-import { formatPhoneDisplay, toLocalDateISO } from '../utils/format.ts';
+import {
+  formatPhoneDisplay,
+  sanitizeSpreadsheetCell,
+  toLocalDateISO,
+} from '../utils/format.ts';
+
+interface RawGoogleSheetMeta {
+  properties?: {
+    sheetId?: number;
+    title?: string;
+    gridProperties?: {
+      rowCount?: number;
+      columnCount?: number;
+    };
+  };
+}
 
 export interface DriveSpreadsheetFile {
   id: string;
@@ -69,7 +84,10 @@ export async function listDriveSpreadsheets(
   accessToken: string,
   searchQuery = ''
 ): Promise<DriveSpreadsheetFile[]> {
-  const escaped = searchQuery.trim().replace(/'/g, "\\'");
+  const escaped = searchQuery
+    .trim()
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
   const qParts = [
     "mimeType='application/vnd.google-apps.spreadsheet'",
     'trashed=false',
@@ -104,7 +122,7 @@ export async function getSpreadsheetMetadata(
   );
 
   const sheets: SpreadsheetTabMeta[] = Array.isArray(data.sheets)
-    ? data.sheets.map((s: any) => ({
+    ? (data.sheets as RawGoogleSheetMeta[]).map((s) => ({
         sheetId: s.properties?.sheetId ?? 0,
         title: s.properties?.title ?? 'Untitled',
         rowCount: s.properties?.gridProperties?.rowCount ?? 0,
@@ -131,7 +149,7 @@ export async function readSheetValues(
   accessToken: string,
   spreadsheetId: string,
   tabTitle: string,
-  cellRange = 'A1:R500'
+  cellRange = 'A1:Z'
 ): Promise<string[][]> {
   const range = formatA1Range(tabTitle, cellRange);
   const data = await googleFetch(
@@ -172,7 +190,7 @@ export async function createKsbSpreadsheet(
     title: data.properties?.title ?? title,
     spreadsheetUrl: data.spreadsheetUrl,
     sheets: Array.isArray(data.sheets)
-      ? data.sheets.map((s: any) => ({
+      ? (data.sheets as RawGoogleSheetMeta[]).map((s) => ({
           sheetId: s.properties?.sheetId ?? 0,
           title: s.properties?.title ?? '',
           rowCount: s.properties?.gridProperties?.rowCount ?? 1000,
@@ -336,24 +354,27 @@ export async function syncKsbDataToSpreadsheet(params: {
     }
   }
 
-  // Clear existing contents in those 3 tabs before writing
-  await googleFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
-    accessToken,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ranges: [
-          formatA1Range('Orders', 'A1:Z5000'),
-          formatA1Range('Pelanggan_CRM', 'A1:Z5000'),
-          formatA1Range('Master_Tarif', 'A1:Z2000'),
-        ],
-      }),
-    }
-  );
+  const sanitizeRows = (rows: (string | number)[][]): (string | number)[][] =>
+    rows.map((row) => row.map((cell) => sanitizeSpreadsheetCell(cell)));
 
-  // Batch update all 3 tabs
+  const safeOrdersRows = sanitizeRows(ordersRows);
+  const safeCustomerRows = sanitizeRows(customerRows);
+  const safeTariffRows = sanitizeRows(tariffRows);
+
+  // Measure existing row counts on existing tabs BEFORE writing so trailing obsolete rows
+  // are only cleared AFTER the new data write succeeds (zero data-wipe window on failure).
+  const tabRowCounts = new Map<string, number>();
+  for (const tab of requiredTabs) {
+    if (!existingTitles.has(tab)) continue;
+    try {
+      const colARows = await readSheetValues(accessToken, spreadsheetId, tab, 'A1:A');
+      tabRowCounts.set(tab, colARows.length);
+    } catch {
+      // Non-fatal: continue with write-first sync
+    }
+  }
+
+  // Write-first: push sanitized rows as RAW literals so formulas never execute on open
   await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
     accessToken,
@@ -361,15 +382,43 @@ export async function syncKsbDataToSpreadsheet(params: {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         data: [
-          { range: formatA1Range('Orders', 'A1'), values: ordersRows },
-          { range: formatA1Range('Pelanggan_CRM', 'A1'), values: customerRows },
-          { range: formatA1Range('Master_Tarif', 'A1'), values: tariffRows },
+          { range: formatA1Range('Orders', 'A1'), values: safeOrdersRows },
+          { range: formatA1Range('Pelanggan_CRM', 'A1'), values: safeCustomerRows },
+          { range: formatA1Range('Master_Tarif', 'A1'), values: safeTariffRows },
         ],
       }),
     }
   );
+
+  // Clear ONLY obsolete trailing rows AFTER the batchUpdate write succeeds
+  const trailingRanges: string[] = [];
+  const writtenCounts: [string, number][] = [
+    ['Orders', safeOrdersRows.length],
+    ['Pelanggan_CRM', safeCustomerRows.length],
+    ['Master_Tarif', safeTariffRows.length],
+  ];
+  for (const [tab, writtenCount] of writtenCounts) {
+    const prevCount = tabRowCounts.get(tab) ?? 0;
+    if (prevCount > writtenCount) {
+      trailingRanges.push(
+        formatA1Range(tab, `A${writtenCount + 1}:Z${prevCount}`)
+      );
+    }
+  }
+
+  if (trailingRanges.length > 0) {
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+      accessToken,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ranges: trailingRanges }),
+      }
+    );
+  }
 
   return getSpreadsheetMetadata(accessToken, spreadsheetId);
 }

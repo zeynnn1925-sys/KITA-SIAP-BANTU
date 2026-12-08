@@ -16,11 +16,13 @@ import {
 
 interface AdminAuthScreenProps {
   authState: Exclude<AdminAuthState, 'authenticated'>;
+  requiresBootstrapToken?: boolean;
   authConnectionError?: boolean;
   onRetryConnection?: () => void;
   onSetupPasscode: (
     passcode: string,
-    remember?: boolean
+    remember?: boolean,
+    bootstrapToken?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   onLogin: (
     passcode: string,
@@ -30,6 +32,7 @@ interface AdminAuthScreenProps {
 
 export function AdminAuthScreen({
   authState,
+  requiresBootstrapToken = false,
   authConnectionError = false,
   onRetryConnection,
   onSetupPasscode,
@@ -37,6 +40,7 @@ export function AdminAuthScreen({
 }: AdminAuthScreenProps) {
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [bootstrapToken, setBootstrapToken] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
   const [rememberSession, setRememberSession] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -44,7 +48,8 @@ export function AdminAuthScreen({
 
   const trimmedPass = passcode.trim();
   const trimmedConfirm = confirmPasscode.trim();
-  const meetsLength = trimmedPass.length >= 6 && trimmedPass.length <= 128;
+  const trimmedBootstrap = bootstrapToken.trim();
+  const meetsLength = trimmedPass.length >= 8 && trimmedPass.length <= 128;
   const confirmMatches = trimmedConfirm.length > 0 && trimmedPass === trimmedConfirm;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -52,8 +57,12 @@ export function AdminAuthScreen({
     setErrorMsg('');
 
     if (authState === 'needs_setup') {
-      if (trimmedPass.length < 6 || trimmedPass.length > 128) {
-        setErrorMsg('Passcode admin minimal 6 karakter (maksimal 128 karakter).');
+      if (requiresBootstrapToken && !trimmedBootstrap) {
+        setErrorMsg('Masukkan Token Bootstrap Server untuk aktivasi awal.');
+        return;
+      }
+      if (trimmedPass.length < 8 || trimmedPass.length > 128) {
+        setErrorMsg('Passcode admin minimal 8 karakter (maksimal 128 karakter).');
         return;
       }
       if (trimmedPass !== trimmedConfirm) {
@@ -61,13 +70,18 @@ export function AdminAuthScreen({
         return;
       }
       setSubmitting(true);
-      const res = await onSetupPasscode(trimmedPass, rememberSession);
+      const res = await onSetupPasscode(
+        trimmedPass,
+        rememberSession,
+        requiresBootstrapToken ? trimmedBootstrap : undefined
+      );
       setSubmitting(false);
       if (!res.ok) {
         setErrorMsg(res.error || 'Gagal menyimpan passcode.');
       } else {
         setPasscode('');
         setConfirmPasscode('');
+        setBootstrapToken('');
       }
       return;
     }
@@ -171,7 +185,7 @@ export function AdminAuthScreen({
                   className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]"
                 >
                   {authState === 'needs_setup'
-                    ? 'Buat Passcode Admin (min. 6 karakter)'
+                    ? 'Buat Passcode Admin (min. 8 karakter)'
                     : 'Passcode Admin'}
                 </label>
                 <div className="relative flex items-center">
@@ -190,7 +204,7 @@ export function AdminAuthScreen({
                     }}
                     placeholder={
                       authState === 'needs_setup'
-                        ? 'Minimal 6 karakter...'
+                        ? 'Minimal 8 karakter...'
                         : 'Masukkan passcode admin...'
                     }
                     className="memphis-focus min-h-[44px] w-full rounded-xl border-[2.5px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)] pl-3.5 pr-12 font-mono text-sm font-bold text-[var(--memphis-plum)]"
@@ -212,6 +226,29 @@ export function AdminAuthScreen({
 
               {authState === 'needs_setup' && (
                 <>
+                  {requiresBootstrapToken && (
+                    <div>
+                      <label
+                        htmlFor="ksb-admin-bootstrap-token"
+                        className="mb-1 block text-xs font-bold text-[var(--memphis-plum)]"
+                      >
+                        Token Bootstrap Server (KSB_ADMIN_BOOTSTRAP_TOKEN)
+                      </label>
+                      <input
+                        id="ksb-admin-bootstrap-token"
+                        type={showPasscode ? 'text' : 'password'}
+                        required
+                        value={bootstrapToken}
+                        onChange={(e) => {
+                          setBootstrapToken(e.target.value);
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        placeholder="Masukkan token bootstrap server..."
+                        className="memphis-focus min-h-[44px] w-full rounded-xl border-[2.5px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3.5 font-mono text-sm font-bold text-[var(--memphis-plum)]"
+                      />
+                    </div>
+                  )}
+
                   <div>
                     <label
                       htmlFor="ksb-admin-passcode-confirm"
@@ -259,7 +296,7 @@ export function AdminAuthScreen({
                       }`}
                     >
                       <Check className="h-3.5 w-3.5" />
-                      <span>Min. 6 karakter</span>
+                      <span>Min. 8 karakter</span>
                     </span>
                     <span
                       className={`inline-flex items-center gap-1 rounded-lg border-2 border-[var(--memphis-plum)] px-2.5 py-1 ${

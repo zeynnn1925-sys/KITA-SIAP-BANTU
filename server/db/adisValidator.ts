@@ -329,43 +329,49 @@ export function runAdisAudit(): AdisAuditReport {
   const arithmeticMismatchCount = count(`
     SELECT COUNT(*) AS cnt
     FROM service_orders
-    WHERE total_price != MAX(0, base_price + condition_cost - discount)
-       OR operational_cost < 0
-       OR technician_fee < 0
+    WHERE is_test = 0
+      AND (
+        total_price != MAX(0, base_price + condition_cost - discount)
+        OR operational_cost < 0
+        OR technician_fee < 0
+      )
   `);
 
   const paymentMismatchCount = count(`
     SELECT COUNT(*) AS cnt
     FROM service_orders
-    WHERE (payment_status = 'Lunas' AND paid_amount != total_price)
-       OR (payment_status = 'Belum Bayar' AND paid_amount != 0)
-       OR (payment_status = 'DP' AND (paid_amount < 0 OR paid_amount > total_price))
+    WHERE is_test = 0
+      AND (
+        (payment_status = 'Lunas' AND paid_amount != total_price)
+        OR (payment_status = 'Belum Bayar' AND paid_amount != 0)
+        OR (payment_status = 'DP' AND (paid_amount < 0 OR paid_amount > total_price))
+      )
   `);
 
   const orphanCustomerOrders = count(`
     SELECT COUNT(*) AS cnt
     FROM service_orders so
     LEFT JOIN customers c ON c.id = so.customer_id
-    WHERE c.id IS NULL
+    WHERE so.is_test = 0 AND c.id IS NULL
   `);
 
   const orphanCategoryOrders = count(`
     SELECT COUNT(*) AS cnt
     FROM service_orders so
     LEFT JOIN service_categories sc ON sc.id = so.category_id
-    WHERE sc.id IS NULL
+    WHERE so.is_test = 0 AND sc.id IS NULL
   `);
 
   const orphanTechnicianOrders = count(`
     SELECT COUNT(*) AS cnt
     FROM service_orders so
     LEFT JOIN technicians t ON t.id = so.technician_id
-    WHERE so.technician_id IS NOT NULL AND t.id IS NULL
+    WHERE so.is_test = 0 AND so.technician_id IS NOT NULL AND t.id IS NULL
   `);
 
   const duplicateInvoiceCount = count(`
     SELECT COUNT(*) AS cnt FROM (
-      SELECT invoice_number FROM service_orders GROUP BY invoice_number HAVING COUNT(*) > 1
+      SELECT invoice_number FROM service_orders WHERE is_test = 0 GROUP BY invoice_number HAVING COUNT(*) > 1
     )
   `);
 
@@ -378,7 +384,8 @@ export function runAdisAudit(): AdisAuditReport {
   const orderRows = db
     .prepare(
       `SELECT invoice_number, date, customer_name_snapshot, customer_phone_snapshot, category_id
-       FROM service_orders`
+       FROM service_orders
+       WHERE is_test = 0`
     )
     .all() as {
     invoice_number: string;

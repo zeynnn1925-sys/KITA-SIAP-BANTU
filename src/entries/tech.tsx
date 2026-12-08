@@ -1,6 +1,10 @@
 import { createRoot } from 'react-dom/client';
+import { AppErrorBoundary } from '../components/AppErrorBoundary';
 import { TechnicianPortalView } from '../components/TechnicianPortalView';
+import { installGlobalErrorTelemetry } from '../lib/sentinelClient';
 import '../index.css';
+
+installGlobalErrorTelemetry('technician');
 
 function readTechTokenFromPath(): string {
   if (typeof window === 'undefined') return '';
@@ -20,4 +24,8 @@ function TechApp() {
   return <TechnicianPortalView token={token} />;
 }
 
-createRoot(document.getElementById('root')!).render(<TechApp />);
+createRoot(document.getElementById('root')!).render(
+  <AppErrorBoundary portalName="technician">
+    <TechApp />
+  </AppErrorBoundary>
+);

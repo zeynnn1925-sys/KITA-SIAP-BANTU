@@ -40,18 +40,25 @@ export function formatPhoneDisplay(raw: string): string {
   return local;
 }
 
+const jakartaDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Jakarta',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 export function toLocalDateISO(date: Date = new Date()): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return jakartaDateFormatter.format(date);
 }
 
 export function addDaysISO(dateISO: string, days: number): string {
   const [y, m, d] = dateISO.split('-').map(Number);
-  const dt = new Date(y, (m || 1) - 1, d || 1);
-  dt.setDate(dt.getDate() + days);
-  return toLocalDateISO(dt);
+  const utcMs = Date.UTC(y || 1970, (m || 1) - 1, (d || 1) + days);
+  const dt = new Date(utcMs);
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
 }
 
 export function diffDaysISO(fromISO: string, toISO: string): number {
@@ -452,12 +459,30 @@ export function parseWhatsAppOrderText(
   return result;
 }
 
-function escapeCsvCell(value: string | number | undefined | null): string {
+const FORMULA_LEADING_PATTERN = /^[\t\r\n ]*[=+\-@]/;
+
+export function sanitizeSpreadsheetCell(value: string | number | undefined | null): string | number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : 0;
+  }
   const str = String(value ?? '');
-  if (str.includes('"') || str.includes(',') || str.includes('\n') || str.includes('\r')) {
-    return `"${str.replace(/"/g, '""')}"`;
+  if (!str) return '';
+  if (FORMULA_LEADING_PATTERN.test(str) || str.startsWith('\t') || str.startsWith('\r')) {
+    return `'${str}`;
   }
   return str;
+}
+
+export function escapeCsvCell(value: string | number | undefined | null): string {
+  const raw = String(value ?? '');
+  const safe =
+    FORMULA_LEADING_PATTERN.test(raw) || raw.startsWith('\t') || raw.startsWith('\r')
+      ? `'${raw}`
+      : raw;
+  if (safe.includes('"') || safe.includes(',') || safe.includes('\n') || safe.includes('\r')) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
 }
 
 export function exportOrdersToCSV(orders: ServiceOrder[], filenamePrefix = 'kita-siap-bantu-orders'): void {
@@ -550,12 +575,16 @@ export function exportBackupJSON(
   tariffs: ServiceTariffCategory[],
   technicians?: Technician[]
 ): void {
+  const sanitizedOrders = orders.map((order) => {
+    const { techPortalToken: _omitted, ...safeOrder } = order;
+    return safeOrder;
+  });
   const payload = {
     app: 'KITA SIAP BANTU Field Service CRM',
     hotline: '0896 4357 3243',
     exportedAt: new Date().toISOString(),
-    version: 3,
-    orders,
+    version: 4,
+    orders: sanitizedOrders,
     tariffs,
     ...(technicians ? { technicians } : {}),
   };

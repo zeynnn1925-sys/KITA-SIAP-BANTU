@@ -29,7 +29,7 @@ interface InvoicePreviewDrawerProps {
     paymentStatus: PaymentStatus,
     paymentMethod: PaymentMethod,
     paidAmount?: number
-  ) => void;
+  ) => Promise<void> | void;
   onEditOrder: (order: ServiceOrder) => void;
 }
 
@@ -47,11 +47,13 @@ export function InvoicePreviewDrawer({
   const [dpInput, setDpInput] = useState(0);
   const [selectedMethod, setSelectedMethod] =
     useState<PaymentMethod>('Transfer Bank');
+  const [updatingPayment, setUpdatingPayment] = useState(false);
 
   useEffect(() => {
     if (!order) return;
     setCopied(false);
     setDpMode(false);
+    setUpdatingPayment(false);
     setSelectedMethod(order.paymentMethod ?? 'Transfer Bank');
     setDpInput(
       order.paidAmount > 0
@@ -386,16 +388,26 @@ export function InvoicePreviewDrawer({
               <button
                 key={method}
                 type="button"
-                onClick={() => {
+                disabled={updatingPayment}
+                onClick={async () => {
+                  if (updatingPayment) return;
+                  const prevMethod = selectedMethod;
                   setSelectedMethod(method);
-                  onUpdatePayment(
-                    order.id,
-                    order.paymentStatus,
-                    method,
-                    order.paidAmount
-                  );
+                  setUpdatingPayment(true);
+                  try {
+                    await onUpdatePayment(
+                      order.id,
+                      order.paymentStatus,
+                      method,
+                      order.paidAmount
+                    );
+                  } catch {
+                    setSelectedMethod(prevMethod);
+                  } finally {
+                    setUpdatingPayment(false);
+                  }
                 }}
-                className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] px-3.5 text-xs font-bold ${
+                className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] px-3.5 text-xs font-bold disabled:opacity-60 ${
                   selectedMethod === method
                     ? 'bg-[var(--memphis-yellow)] text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-pink)]'
                     : 'bg-[var(--memphis-cream)] text-[var(--memphis-plum)] hover:bg-[var(--memphis-mint)]/30'
@@ -409,11 +421,20 @@ export function InvoicePreviewDrawer({
           <div className="mt-3 grid grid-cols-3 gap-2">
             <button
               type="button"
-              onClick={() => {
-                setDpMode(false);
-                onUpdatePayment(order.id, 'Belum Bayar', selectedMethod, 0);
+              disabled={updatingPayment}
+              onClick={async () => {
+                if (updatingPayment) return;
+                setUpdatingPayment(true);
+                try {
+                  await onUpdatePayment(order.id, 'Belum Bayar', selectedMethod, 0);
+                  setDpMode(false);
+                } catch {
+                  // handled by caller toast
+                } finally {
+                  setUpdatingPayment(false);
+                }
               }}
-              className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 px-2 text-xs font-bold ${
+              className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 px-2 text-xs font-bold disabled:opacity-60 ${
                 order.paymentStatus === 'Belum Bayar'
                   ? 'border-[var(--memphis-pink)] bg-[var(--memphis-plum)] text-[var(--memphis-yellow)] shadow-[3px_3px_0_0_var(--memphis-pink)]'
                   : 'border-[var(--memphis-plum)] bg-[var(--memphis-cream)] text-[var(--memphis-plum)]'
@@ -424,8 +445,9 @@ export function InvoicePreviewDrawer({
 
             <button
               type="button"
+              disabled={updatingPayment}
               onClick={() => setDpMode((prev) => !prev)}
-              className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] px-2 text-xs font-bold ${
+              className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] px-2 text-xs font-bold disabled:opacity-60 ${
                 order.paymentStatus === 'DP' || dpMode
                   ? 'bg-[var(--memphis-yellow)] text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-plum)]'
                   : 'bg-[var(--memphis-cream)] text-[var(--memphis-plum)]'
@@ -436,16 +458,25 @@ export function InvoicePreviewDrawer({
 
             <button
               type="button"
-              onClick={() => {
-                setDpMode(false);
-                onUpdatePayment(
-                  order.id,
-                  'Lunas',
-                  selectedMethod,
-                  order.totalPrice
-                );
+              disabled={updatingPayment}
+              onClick={async () => {
+                if (updatingPayment) return;
+                setUpdatingPayment(true);
+                try {
+                  await onUpdatePayment(
+                    order.id,
+                    'Lunas',
+                    selectedMethod,
+                    order.totalPrice
+                  );
+                  setDpMode(false);
+                } catch {
+                  // handled by caller toast
+                } finally {
+                  setUpdatingPayment(false);
+                }
               }}
-              className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] px-2 text-xs font-bold ${
+              className={`memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] px-2 text-xs font-bold disabled:opacity-60 ${
                 order.paymentStatus === 'Lunas'
                   ? 'bg-[var(--memphis-mint)] text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-plum)]'
                   : 'bg-[var(--memphis-cream)] text-[var(--memphis-plum)] hover:bg-[var(--memphis-mint)]/35'
@@ -477,13 +508,22 @@ export function InvoicePreviewDrawer({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  onUpdatePayment(order.id, 'DP', selectedMethod, dpInput);
-                  setDpMode(false);
+                disabled={updatingPayment}
+                onClick={async () => {
+                  if (updatingPayment) return;
+                  setUpdatingPayment(true);
+                  try {
+                    await onUpdatePayment(order.id, 'DP', selectedMethod, dpInput);
+                    setDpMode(false);
+                  } catch {
+                    // keep DP mode open so user can adjust
+                  } finally {
+                    setUpdatingPayment(false);
+                  }
                 }}
-                className="memphis-interactive memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-plum)] px-4 text-xs font-bold text-[var(--memphis-yellow)] shadow-[3px_3px_0_0_var(--memphis-pink)]"
+                className="memphis-interactive memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-plum)] px-4 text-xs font-bold text-[var(--memphis-yellow)] shadow-[3px_3px_0_0_var(--memphis-pink)] disabled:opacity-60"
               >
-                Simpan DP
+                {updatingPayment ? 'Menyimpan...' : 'Simpan DP'}
               </button>
             </div>
           )}

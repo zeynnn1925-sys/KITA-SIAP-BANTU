@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { SheetsMirrorStatus } from '../../src/types.ts';
+import { sanitizeSpreadsheetCell } from '../../src/utils/format.ts';
 import { getDb } from '../db/database.ts';
 
 const ORDERS_TAB_HEADERS = [
@@ -40,6 +41,17 @@ interface QueueRow {
 let cachedAccessToken: { token: string; expiresAtMs: number } | null = null;
 let isWorkerRunning = false;
 let workerTimer: NodeJS.Timeout | null = null;
+
+export type SheetsFailureHook = (
+  errorMessage: string,
+  context: { isFinalFailure: boolean; attempts: number; operationCount: number }
+) => void;
+
+let registeredSheetsFailureHook: SheetsFailureHook | null = null;
+
+export function registerSheetsFailureHook(hook: SheetsFailureHook | null): void {
+  registeredSheetsFailureHook = hook;
+}
 
 function parseServiceAccountCreds(): ServiceAccountCreds | null {
   const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim();
@@ -226,22 +238,24 @@ function buildOrdersSheetMatrix(): (string | number)[][] {
     const detail = `${ord.spec_label} · ${ord.condition_label}`;
 
     rows.push([
-      ord.invoice_number || ord.id,
-      ord.created_at,
-      ord.date,
-      ord.time || '09:00',
-      ord.category_id,
-      categoryName,
-      detail,
-      ord.total_price,
-      ord.customer_name_snapshot,
-      formatWaAsPlainText(ord.customer_phone_snapshot),
-      ord.address ? `${ord.address}${ord.area ? ` (${ord.area})` : ''}` : ord.area || '-',
-      ord.lead_source,
-      ord.campaign_tag || '',
-      ord.technician_name || '',
-      ord.status,
-      ord.notes || '',
+      sanitizeSpreadsheetCell(ord.invoice_number || ord.id),
+      sanitizeSpreadsheetCell(ord.created_at),
+      sanitizeSpreadsheetCell(ord.date),
+      sanitizeSpreadsheetCell(ord.time || '09:00'),
+      sanitizeSpreadsheetCell(ord.category_id),
+      sanitizeSpreadsheetCell(categoryName),
+      sanitizeSpreadsheetCell(detail),
+      typeof ord.total_price === 'number' && Number.isFinite(ord.total_price) ? ord.total_price : 0,
+      sanitizeSpreadsheetCell(ord.customer_name_snapshot),
+      sanitizeSpreadsheetCell(formatWaAsPlainText(ord.customer_phone_snapshot)),
+      sanitizeSpreadsheetCell(
+        ord.address ? `${ord.address}${ord.area ? ` (${ord.area})` : ''}` : ord.area || '-'
+      ),
+      sanitizeSpreadsheetCell(ord.lead_source),
+      sanitizeSpreadsheetCell(ord.campaign_tag || ''),
+      sanitizeSpreadsheetCell(ord.technician_name || ''),
+      sanitizeSpreadsheetCell(ord.status),
+      sanitizeSpreadsheetCell(ord.notes || ''),
     ]);
   }
 
@@ -290,7 +304,7 @@ async function ensureSheetTabExists(
   }
 }
 
-async function mirrorOrdersToGoogleSheets(
+export async function mirrorOrdersToGoogleSheets(
   creds: ServiceAccountCreds,
   spreadsheetId: string,
   tabName: string
@@ -299,26 +313,27 @@ async function mirrorOrdersToGoogleSheets(
   await ensureSheetTabExists(accessToken, spreadsheetId, tabName);
 
   const safeTab = tabName.replace(/'/g, "''");
-  const rangeClear = `'${safeTab}'!A:P`;
-  const clearRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(rangeClear)}:clear`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: '{}',
+  const values = buildOrdersSheetMatrix();
+
+  // Read existing populated row count before writing so we never wipe data if write fails
+  let existingRowCount = 0;
+  try {
+    const colReadRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`'${safeTab}'!A:A`)}?majorDimension=ROWS`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    if (colReadRes.ok) {
+      const colData = (await colReadRes.json()) as { values?: unknown[][] };
+      existingRowCount = Array.isArray(colData.values) ? colData.values.length : 0;
     }
-  );
-  if (!clearRes.ok) {
-    const errText = await clearRes.text();
-    throw new Error(`Gagal membersihkan tab "${tabName}": ${errText.slice(0, 180)}`);
+  } catch {
+    existingRowCount = 0;
   }
 
-  const values = buildOrdersSheetMatrix();
   const rangeWrite = `'${safeTab}'!A1`;
-  // RAW guarantees WA numbers (08...) and ISO dates (YYYY-MM-DD) remain literal text without leading-zero truncation
+  // Write-first: RAW preserves phone numbers (08...), ISO dates, and neutralizes formula evaluation
   const writeRes = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(rangeWrite)}?valueInputOption=RAW`,
     {
@@ -334,6 +349,26 @@ async function mirrorOrdersToGoogleSheets(
   if (!writeRes.ok) {
     const errText = await writeRes.text();
     throw new Error(`Gagal menulis ke tab "${tabName}": ${errText.slice(0, 180)}`);
+  }
+
+  // Only clear trailing obsolete rows AFTER the new matrix is safely committed
+  if (existingRowCount > values.length) {
+    const trailingRange = `'${safeTab}'!A${values.length + 1}:P${existingRowCount}`;
+    const clearTrailingRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(trailingRange)}:clear`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      }
+    );
+    if (!clearTrailingRes.ok) {
+      const errText = await clearTrailingRes.text();
+      throw new Error(`Data baru tersimpan, namun gagal membersihkan baris sisa tab "${tabName}": ${errText.slice(0, 180)}`);
+    }
   }
 }
 
@@ -479,12 +514,39 @@ export async function processSheetsQueueTick(
           item.id
         );
       }
+
+      if (registeredSheetsFailureHook) {
+        const maxAttempted = Math.max(...dueItems.map((i) => i.attempts + 1));
+        const anyFinal = dueItems.some((i) => i.attempts + 1 >= MAX_RETRY_ATTEMPTS);
+        try {
+          registeredSheetsFailureHook(errMsg, {
+            isFinalFailure: anyFinal,
+            attempts: maxAttempted,
+            operationCount: dueItems.length,
+          });
+        } catch {
+          // Sentinel observer must never break queue error handling
+        }
+      }
     }
 
     return getSheetsMirrorStatus();
   } finally {
     isWorkerRunning = false;
   }
+}
+
+export function retryFailedSheetsQueue(): number {
+  const db = getDb();
+  const nowISO = new Date().toISOString();
+  const res = db
+    .prepare(
+      `UPDATE sheets_sync_queue
+       SET status = 'pending', attempts = 0, next_retry_at = ?, last_error = NULL, updated_at = ?
+       WHERE status = 'failed'`
+    )
+    .run(nowISO, nowISO);
+  return Number(res.changes ?? 0);
 }
 
 export function startSheetsMirrorWorker() {
@@ -503,4 +565,11 @@ export function startSheetsMirrorWorker() {
     void processSheetsQueueTick(false);
   }, 5000);
   workerTimer.unref?.();
+}
+
+export function stopSheetsMirrorWorker(): void {
+  if (workerTimer) {
+    clearInterval(workerTimer);
+    workerTimer = null;
+  }
 }

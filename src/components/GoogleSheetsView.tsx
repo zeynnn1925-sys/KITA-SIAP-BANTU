@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -21,6 +20,7 @@ import {
   googleSignIn,
   initAuth,
   logout,
+  type WorkspaceUser,
 } from '../lib/googleAuth';
 import {
   createKsbSpreadsheet,
@@ -53,6 +53,12 @@ interface GoogleSheetsViewProps {
     status?: SheetsMirrorStatus;
     error?: string;
   }>;
+  onRetryFailedSheetsMirror?: () => Promise<{
+    ok: boolean;
+    requeuedCount?: number;
+    status?: SheetsMirrorStatus;
+    error?: string;
+  }>;
   onImportOrdersFromSheet: (importedOrders: ServiceOrder[]) => Promise<void>;
   onToast: (text: string, tone?: 'ok' | 'err') => void;
 }
@@ -79,13 +85,14 @@ export function GoogleSheetsView({
   sheetsMirror,
   onRefreshSheetsMirror,
   onResyncSheetsMirror,
+  onRetryFailedSheetsMirror,
   onImportOrdersFromSheet,
   onToast,
 }: GoogleSheetsViewProps) {
   const [mirrorSyncing, setMirrorSyncing] = useState(false);
 
   const [needsAuth, setNeedsAuth] = useState(true);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<WorkspaceUser | null>(null);
   const [token, setToken] = useState<string | null>(() => getAccessToken());
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
@@ -119,6 +126,23 @@ export function GoogleSheetsView({
       onToast('Sinkronisasi ulang Google Sheets Mirror selesai dijalankan.');
     } else {
       onToast(res.error || 'Gagal menjalankan sync ulang server.', 'err');
+    }
+  };
+
+  const handleRetryFailedMirror = async () => {
+    if (!onRetryFailedSheetsMirror) return;
+    setMirrorSyncing(true);
+    const res = await onRetryFailedSheetsMirror();
+    setMirrorSyncing(false);
+    if (res.ok) {
+      onToast(
+        `${res.requeuedCount ?? 0} antrean mirror yang gagal diproses ulang.`
+      );
+    } else {
+      onToast(
+        res.error || 'Gagal memproses ulang antrean mirror yang gagal.',
+        'err'
+      );
     }
   };
 
@@ -266,6 +290,7 @@ export function GoogleSheetsView({
 
     setSyncing(true);
     try {
+      const productionOrders = orders.filter((o) => !o.isTest);
       if (pendingAction.type === 'create_sheet') {
         const created = await createKsbSpreadsheet(
           activeToken,
@@ -274,7 +299,7 @@ export function GoogleSheetsView({
         const synced = await syncKsbDataToSpreadsheet({
           accessToken: activeToken,
           spreadsheetId: created.spreadsheetId,
-          orders,
+          orders: productionOrders,
           customers,
           tariffs,
         });
@@ -292,7 +317,7 @@ export function GoogleSheetsView({
         const synced = await syncKsbDataToSpreadsheet({
           accessToken: activeToken,
           spreadsheetId: pendingAction.spreadsheetId,
-          orders,
+          orders: productionOrders,
           customers,
           tariffs,
         });
@@ -308,12 +333,12 @@ export function GoogleSheetsView({
         );
         setPreviewRows(rows);
         onToast(
-          `Sinkronisasi selesai: ${orders.length} order & ${customers.length} pelanggan tertulis ke Google Sheets.`
+          `Sinkronisasi selesai: ${productionOrders.length} order produksi & ${customers.length} pelanggan tertulis ke Google Sheets.`
         );
       } else if (pendingAction.type === 'pull_import') {
         await onImportOrdersFromSheet(pendingAction.parsedOrders);
         onToast(
-          `Berhasil mengimpor ${pendingAction.parsedOrders.length} order dari tab "${pendingAction.tabTitle}" ke SQLite.`
+          `Berhasil menggabungkan ${pendingAction.parsedOrders.length} order dari tab "${pendingAction.tabTitle}" ke SQLite tanpa menghapus data yang ada.`
         );
       }
       setPendingAction(null);
@@ -397,6 +422,17 @@ export function GoogleSheetsView({
               >
                 <RefreshCw className="h-4 w-4" />
                 <span>Cek Status</span>
+              </button>
+            )}
+            {onRetryFailedSheetsMirror && (sheetsMirror?.failedCount ?? 0) > 0 && (
+              <button
+                type="button"
+                disabled={mirrorSyncing || !sheetsMirror?.configured}
+                onClick={handleRetryFailedMirror}
+                className="memphis-interactive memphis-focus inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border-2 border-[var(--memphis-pink)] bg-[var(--memphis-yellow)] px-3.5 text-xs font-bold text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-pink)] disabled:opacity-50"
+              >
+                <RefreshCw className="h-4 w-4" />
+                <span>Coba Lagi Gagal ({sheetsMirror?.failedCount ?? 0})</span>
               </button>
             )}
             {onResyncSheetsMirror && (
@@ -899,8 +935,7 @@ export function GoogleSheetsView({
 
               {pendingAction.type === 'pull_import' && (
                 <p>
-                  Operasi ini akan menggantikan daftar order saat ini di database
-                  SQLite dengan{' '}
+                  Operasi ini akan menggabungkan (merge/upsert){' '}
                   <strong className="font-mono font-bold">
                     {pendingAction.parsedOrders.length} order valid
                   </strong>{' '}
@@ -908,7 +943,9 @@ export function GoogleSheetsView({
                   <strong className="font-mono font-bold">
                     {pendingAction.tabTitle}
                   </strong>{' '}
-                  pada spreadsheet "{pendingAction.spreadsheetTitle}"
+                  pada spreadsheet "{pendingAction.spreadsheetTitle}" ke database
+                  SQLite tanpa menghapus pelanggan, foto lapangan, kode lacak, atau
+                  penugasan teknisi yang sudah ada
                   {pendingAction.skippedCount > 0
                     ? ` (${pendingAction.skippedCount} baris dilewati karena nama/WA kosong).`
                     : '.'}

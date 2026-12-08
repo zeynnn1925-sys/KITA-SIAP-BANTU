@@ -3,17 +3,46 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_MASTER_TARIFFS } from '../../src/utils/defaultCatalog.ts';
+import { isProtectedLivePreviewPath } from './migrationEngine.ts';
+import { bootstrapPhase4Schema } from './migrations/phase4SqliteMigrations.ts';
 
-const DATA_DIR = process.env.KSB_DATA_DIR?.trim()
-  ? path.resolve(process.env.KSB_DATA_DIR.trim())
-  : path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'ksb_ops.sqlite');
+let testDataDirOverride: string | null = null;
 
 export function getDataDir(): string {
-  return DATA_DIR;
+  if (testDataDirOverride) {
+    return testDataDirOverride;
+  }
+  return process.env.KSB_DATA_DIR?.trim()
+    ? path.resolve(process.env.KSB_DATA_DIR.trim())
+    : path.resolve(process.cwd(), 'data');
+}
+
+function getDbPath(): string {
+  return path.join(getDataDir(), 'ksb_ops.sqlite');
 }
 
 let dbInstance: DatabaseSync | null = null;
+
+export function closeDb(): void {
+  if (dbInstance) {
+    try {
+      dbInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore checkpoint failure during shutdown/reset
+    }
+    try {
+      dbInstance.close();
+    } catch {
+      // ignore close failure
+    }
+    dbInstance = null;
+  }
+}
+
+export function setDbDataDirOverride(dir: string | null): void {
+  closeDb();
+  testDataDirOverride = dir ? path.resolve(dir) : null;
+}
 
 interface MigrationSpec {
   version: string;
@@ -497,6 +526,82 @@ const MIGRATIONS: MigrationSpec[] = [
       DROP TABLE IF EXISTS sheets_sync_queue;
     `,
   },
+  {
+    version: '008_audit_immutability_and_order_guards',
+    description:
+      'Enforce append-only immutability on audit_events (DB-03) and cross-column financial/payment consistency triggers on non-test service_orders (DB-04)',
+    upSql: `
+      CREATE TRIGGER IF NOT EXISTS trg_audit_events_prevent_update
+      BEFORE UPDATE ON audit_events
+      BEGIN
+        SELECT RAISE(ABORT, 'DB-03: audit_events bersifat append-only dan tidak dapat diubah.');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_audit_events_prevent_delete
+      BEFORE DELETE ON audit_events
+      BEGIN
+        SELECT RAISE(ABORT, 'DB-03: audit_events bersifat append-only dan tidak dapat dihapus.');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_service_orders_validate_insert
+      BEFORE INSERT ON service_orders
+      WHEN NEW.is_test = 0
+      BEGIN
+        SELECT CASE
+          WHEN NEW.total_price != MAX(0, NEW.base_price + NEW.condition_cost - NEW.discount)
+          THEN RAISE(ABORT, 'DB-04: total_price tidak konsisten dengan base_price + condition_cost - discount.')
+        END;
+        SELECT CASE
+          WHEN NEW.payment_status = 'Lunas' AND NEW.paid_amount != NEW.total_price
+          THEN RAISE(ABORT, 'DB-04: status Lunas mewajibkan paid_amount sama dengan total_price.')
+        END;
+        SELECT CASE
+          WHEN NEW.payment_status = 'Belum Bayar' AND NEW.paid_amount != 0
+          THEN RAISE(ABORT, 'DB-04: status Belum Bayar mewajibkan paid_amount = 0.')
+        END;
+        SELECT CASE
+          WHEN NEW.payment_status = 'DP' AND (NEW.paid_amount < 0 OR NEW.paid_amount > NEW.total_price)
+          THEN RAISE(ABORT, 'DB-04: paid_amount untuk DP harus di antara 0 dan total_price.')
+        END;
+        SELECT CASE
+          WHEN NEW.status = 'Dibatalkan' AND (NEW.payment_status != 'Belum Bayar' OR NEW.paid_amount != 0)
+          THEN RAISE(ABORT, 'DB-04: order Dibatalkan wajib berstatus Belum Bayar (paid_amount = 0).')
+        END;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_service_orders_validate_update
+      BEFORE UPDATE ON service_orders
+      WHEN NEW.is_test = 0
+      BEGIN
+        SELECT CASE
+          WHEN NEW.total_price != MAX(0, NEW.base_price + NEW.condition_cost - NEW.discount)
+          THEN RAISE(ABORT, 'DB-04: total_price tidak konsisten dengan base_price + condition_cost - discount.')
+        END;
+        SELECT CASE
+          WHEN NEW.payment_status = 'Lunas' AND NEW.paid_amount != NEW.total_price
+          THEN RAISE(ABORT, 'DB-04: status Lunas mewajibkan paid_amount sama dengan total_price.')
+        END;
+        SELECT CASE
+          WHEN NEW.payment_status = 'Belum Bayar' AND NEW.paid_amount != 0
+          THEN RAISE(ABORT, 'DB-04: status Belum Bayar mewajibkan paid_amount = 0.')
+        END;
+        SELECT CASE
+          WHEN NEW.payment_status = 'DP' AND (NEW.paid_amount < 0 OR NEW.paid_amount > NEW.total_price)
+          THEN RAISE(ABORT, 'DB-04: paid_amount untuk DP harus di antara 0 dan total_price.')
+        END;
+        SELECT CASE
+          WHEN NEW.status = 'Dibatalkan' AND (NEW.payment_status != 'Belum Bayar' OR NEW.paid_amount != 0)
+          THEN RAISE(ABORT, 'DB-04: order Dibatalkan wajib berstatus Belum Bayar (paid_amount = 0).')
+        END;
+      END;
+    `,
+    rollbackSql: `
+      DROP TRIGGER IF EXISTS trg_audit_events_prevent_update;
+      DROP TRIGGER IF EXISTS trg_audit_events_prevent_delete;
+      DROP TRIGGER IF EXISTS trg_service_orders_validate_insert;
+      DROP TRIGGER IF EXISTS trg_service_orders_validate_update;
+    `,
+  },
 ];
 
 const TRACKING_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -689,16 +794,24 @@ export function seedDatabaseIfEmpty(db: DatabaseSync, forceReset = false) {
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
 
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const dataDir = getDataDir();
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
   }
 
-  const db = new DatabaseSync(DB_PATH);
+  const dbPath = getDbPath();
+  const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA busy_timeout = 5000;');
 
   applyMigrations(db);
+  if (
+    process.env.KSB_ENABLE_PHASE4_MIGRATIONS === '1' &&
+    !isProtectedLivePreviewPath(dbPath)
+  ) {
+    bootstrapPhase4Schema(db);
+  }
   seedDatabaseIfEmpty(db, false);
 
   dbInstance = db;

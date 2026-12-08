@@ -4,23 +4,48 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  AdminBootstrapAuthError,
   changeAdminPasscode,
   claimInitialAdminPasscode,
+  createOperatorUserTx,
   getAuthStatusSummary,
+  listOperatorUsers,
   loginAdminWithPasscode,
+  loginOperatorWithCredentials,
   logoutAdminSession,
+  recordRbacSecurityAuditEvent,
+  resolveAuthenticatedAdminActor,
+  revokeOperatorSessionsTx,
   revokeTechTokensForOrder,
   rotateTechTokenForOrder,
-  verifyAdminSessionToken,
+  setOperatorActiveTx,
+  updateOperatorRoleTx,
+  validateAdminProductionStartup,
   verifyTechAccessToken,
 } from './server/auth.ts';
 import {
+  assertAuthorized,
+  hasPermission,
+  RbacAuthorizationError,
+  type RbacActorContext,
+  type RbacPermission,
+  type RbacRole,
+} from './server/security/rbacPolicy.ts';
+import {
   buildBackupPayload,
+  decryptBackupText,
+  encryptBackupText,
+  getBackupReadinessSummary,
+  isEncryptedBackupConfigured,
+  isEncryptedBackupEnvelope,
   listDailyBackups,
   runDailyBackupIfNeeded,
   startDailyBackupScheduler,
+  stopDailyBackupScheduler,
+  verifyBackupBundle,
 } from './server/db/backup.ts';
-import { getDataDir, getDb } from './server/db/database.ts';
+import { closeDb, getDataDir, getDb } from './server/db/database.ts';
+import { computeAdisBusinessIntelligence } from './server/db/adisAnalytics.ts';
 import { runAdisAudit } from './server/db/adisValidator.ts';
 import {
   archiveCategoryTariffTx,
@@ -34,12 +59,16 @@ import {
   getAllTariffs,
   getAllTechnicians,
   getAuditEvents,
+  getFinancialReconciliationTx,
+  getOrderLedgerSummaryTx,
   getPublicAvailabilityForDate,
   getPublicTariffs,
   getSystemSettings,
   getTechnicianTaskByToken,
   importBackupTx,
+  importOrdersFromSheetsMergeTx,
   normalizeEmbedOriginsList,
+  recordOrderLedgerMutationTx,
   resetSampleDataTx,
   resetTariffsToDefaultTx,
   toggleTechnicianActiveTx,
@@ -52,11 +81,68 @@ import {
   upsertOrderTx,
   upsertTechnicianTx,
 } from './server/db/repository.ts';
+import type { LedgerTransactionType } from './server/db/phase3LedgerAndInvoice.ts';
 import {
   getSheetsMirrorStatus,
   processSheetsQueueTick,
+  registerSheetsFailureHook,
+  retryFailedSheetsQueue,
   startSheetsMirrorWorker,
+  stopSheetsMirrorWorker,
 } from './server/integrations/googleSheetsMirror.ts';
+import { acknowledgeNotification } from './server/sentinel/notificationService.ts';
+import { isKillSwitchActive, setKillSwitchState } from './server/sentinel/policyEngine.ts';
+import {
+  processRetryQueueTick,
+  requeueDeadLetterJob,
+  runIsolatedRecoverySimulation,
+  sentinelMetrics,
+} from './server/sentinel/reliability.ts';
+import {
+  approvePendingRemediation,
+  rejectPendingRemediation,
+  setSentinelRemediationHooks,
+} from './server/sentinel/remediationExecutor.ts';
+import { detectSecretExposure, sanitizeTelemetryString } from './server/sentinel/sanitizer.ts';
+import { detectSqlInjectionInRequest, recordSecurityAlert } from './server/sentinel/securityDetector.ts';
+import {
+  closeIncidentByAdmin,
+  getSentinelDashboardSnapshot,
+  reportAndHandleIncident,
+  resolveSentinelDb,
+} from './server/sentinel/sentinelCoordinator.ts';
+import { acknowledgeSecurityAlert } from './server/sentinel/sentinelStore.ts';
+import {
+  type CorrelatedRequest,
+  HttpError,
+  logEvent,
+  requestCorrelationMiddleware,
+} from './server/security/logger.ts';
+import {
+  AuthLockoutLimiter,
+  SlidingWindowRateLimiter,
+} from './server/security/rateLimiter.ts';
+import {
+  resolveTrustProxyConfig,
+  type TrustProxyValue,
+} from './server/security/startupConfig.ts';
+import {
+  MultipartParseError,
+  parseMultipartRequest,
+} from './server/storage/multipartParser.ts';
+import {
+  cleanupOrphanedMediaFiles,
+  CloudStorageUnconfiguredError,
+  getOrderMediaById,
+  listOrderMediaMetadata,
+  type MediaBucket,
+  resolveActiveStorageProvider,
+  softDeleteOrderMedia,
+  type StoredMediaMetadata,
+  storeValidatedOrderMedia,
+  UploadValidationError,
+} from './server/storage/storageProvider.ts';
+import { getJakartaTodayISO } from './server/utils/time.ts';
 import type {
   LeadSource,
   OrderStatus,
@@ -66,24 +152,8 @@ import type {
 } from './src/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
-const IS_PROD = process.env.NODE_ENV === 'production';
 const ADMIN_SESSION_COOKIE = 'ksb_admin_session';
 const SESSION_COOKIE_MAX_AGE_SEC = 24 * 60 * 60;
-
-// Initialize SQLite database, migrations, initial seed, automated daily backup & Sheets mirror worker
-getDb();
-startDailyBackupScheduler();
-startSheetsMirrorWorker();
-
-const app = express();
-app.set('trust proxy', 1);
-app.use(express.json({ limit: '3mb' }));
-
-// Scoped IP rate limiters
-interface LockoutBucket {
-  failures: number[];
-  lockedUntil: number;
-}
 
 const ADMIN_WINDOW_MS = 60 * 1000; // 1 minute
 const ADMIN_MAX_FAILURES = 5;
@@ -101,107 +171,231 @@ const TECH_MAX_REQUESTS = 40;
 const WEBHOOK_WINDOW_MS = 60 * 1000;
 const WEBHOOK_MAX_REQUESTS = 30;
 
-const adminLoginLockouts = new Map<string, LockoutBucket>();
-const adminSetupLockouts = new Map<string, LockoutBucket>();
-const trackOrderBuckets = new Map<string, number[]>();
-const publicOrderBuckets = new Map<string, number[]>();
-const techTaskBuckets = new Map<string, number[]>();
-const webhookBuckets = new Map<string, number[]>();
+export interface CreateAppOptions {
+  isProd?: boolean;
+  trustProxy?: TrustProxyValue;
+  enableSchedulers?: boolean;
+  rateLimitMaxEntries?: number;
+}
 
-// Route-level anti-clickjacking & embed allowlist headers
-app.use((req: Request, res: Response, next: NextFunction) => {
-  const pathOnly = req.path || '';
-  if (
-    pathOnly === '/admin' ||
-    pathOnly.startsWith('/admin/') ||
-    pathOnly === '/api/admin' ||
-    pathOnly.startsWith('/api/admin/')
-  ) {
-    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
-    res.setHeader('X-Frame-Options', 'DENY');
-  } else if (pathOnly === '/') {
-    if (IS_PROD) {
-      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
-      res.setHeader('X-Frame-Options', 'DENY');
-    } else {
-      res.removeHeader('X-Frame-Options');
+export function createApp(options?: CreateAppOptions) {
+  const IS_PROD = options?.isProd ?? process.env.NODE_ENV === 'production';
+  const trustProxy = resolveTrustProxyConfig(options?.trustProxy);
+  const enableSchedulers = options?.enableSchedulers ?? false;
+  const maxEntries = options?.rateLimitMaxEntries ?? 10_000;
+
+  // Initialize SQLite database and enforce fail-fast production security config
+  getDb();
+  validateAdminProductionStartup(IS_PROD);
+  resolveSentinelDb();
+
+  if (enableSchedulers) {
+    if (IS_PROD && !isEncryptedBackupConfigured()) {
+      logEvent('warn', 'backup_encryption_unconfigured', {
+        message:
+          'KSB_BACKUP_ENCRYPTION_KEY belum diatur; cadangan harian lokal ditulis tanpa enkripsi payload.',
+      });
     }
-  } else if (pathOnly === '/pesan') {
-    const settings = getSystemSettings();
-    const allowed = normalizeEmbedOriginsList(settings.embedAllowedOrigins);
-    const policy =
-      allowed.length > 0
-        ? `frame-ancestors 'self' ${allowed.join(' ')}`
+    startDailyBackupScheduler();
+    startSheetsMirrorWorker();
+  }
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', trustProxy);
+  app.use(requestCorrelationMiddleware);
+  app.use(express.json({ limit: '3mb' }));
+
+  const adminLoginLockouts = new AuthLockoutLimiter({
+    windowMs: ADMIN_WINDOW_MS,
+    maxFailures: ADMIN_MAX_FAILURES,
+    lockoutMs: ADMIN_LOCKOUT_MS,
+    maxEntries,
+  });
+  const adminSetupLockouts = new AuthLockoutLimiter({
+    windowMs: ADMIN_WINDOW_MS,
+    maxFailures: ADMIN_MAX_FAILURES,
+    lockoutMs: ADMIN_LOCKOUT_MS,
+    maxEntries,
+  });
+  const adminChangePassLockouts = new AuthLockoutLimiter({
+    windowMs: ADMIN_WINDOW_MS,
+    maxFailures: ADMIN_MAX_FAILURES,
+    lockoutMs: ADMIN_LOCKOUT_MS,
+    maxEntries,
+  });
+  const trackOrderBuckets = new SlidingWindowRateLimiter({
+    windowMs: TRACK_WINDOW_MS,
+    maxRequests: TRACK_MAX_ATTEMPTS,
+    maxEntries,
+  });
+  const publicOrderBuckets = new SlidingWindowRateLimiter({
+    windowMs: PUBLIC_ORDER_WINDOW_MS,
+    maxRequests: PUBLIC_ORDER_MAX_REQUESTS,
+    maxEntries,
+  });
+  const techTaskBuckets = new SlidingWindowRateLimiter({
+    windowMs: TECH_WINDOW_MS,
+    maxRequests: TECH_MAX_REQUESTS,
+    maxEntries,
+  });
+  const webhookBuckets = new SlidingWindowRateLimiter({
+    windowMs: WEBHOOK_WINDOW_MS,
+    maxRequests: WEBHOOK_MAX_REQUESTS,
+    maxEntries,
+  });
+  const clientTelemetryBuckets = new SlidingWindowRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 20,
+    maxEntries,
+  });
+
+  setSentinelRemediationHooks({
+    onClearSafeCaches: () => ({
+      prunedTrackBuckets: trackOrderBuckets.prune(),
+      prunedPublicBuckets: publicOrderBuckets.prune(),
+      prunedTechBuckets: techTaskBuckets.prune(),
+      prunedWebhookBuckets: webhookBuckets.prune(),
+      prunedTelemetryBuckets: clientTelemetryBuckets.prune(),
+    }),
+  });
+
+  registerSheetsFailureHook((errorMessage, context) => {
+    void reportAndHandleIncident({
+      sourceLayer: 'google_sheets',
+      affectedModule: 'googleSheetsMirror',
+      errorCode: context.isFinalFailure ? 'SHEETS_FINAL_FAILURE' : 'SHEETS_SYNC_ERROR',
+      errorMessage,
+      evidence: context,
+      requestedSeverity: context.isFinalFailure ? 'HIGH' : 'MEDIUM',
+      autoRemediate: true,
+      useGemini: false,
+      onBroadcastSse: broadcastSentinelEvent,
+    }).catch(() => undefined);
+  });
+
+  // KSB Sentinel HTTP metrics & SQLi probe inspection middleware
+  app.use((req: CorrelatedRequest, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      res.on('finish', () => {
+        sentinelMetrics.recordHttpOutcome(res.statusCode);
+      });
+    }
+
+    if (
+      req.path.startsWith('/api') &&
+      !req.path.endsWith('/media') &&
+      req.path !== '/api/public/telemetry/client-error'
+    ) {
+      const sqliHit = detectSqlInjectionInRequest(req);
+      if (sqliHit.detected) {
+        const sentinelDb = resolveSentinelDb();
+        recordSecurityAlert({
+          category: 'sql_injection',
+          severity: 'HIGH',
+          actorIp: getClientIp(req),
+          path: req.path,
+          summary: `Percobaan SQL injection (${sqliHit.patternName}) diblokir pada ${req.method} ${req.path}.`,
+          evidence: {
+            patternName: sqliHit.patternName,
+            fieldPath: sqliHit.fieldPath,
+            requestId: req.requestId,
+          },
+          blocked: true,
+          db: sentinelDb,
+        });
+        void reportAndHandleIncident({
+          sourceLayer: 'rest_api',
+          affectedModule: req.path,
+          errorCode: 'SQLI_PROBE_BLOCKED',
+          errorMessage: `Percobaan SQL injection (${sqliHit.patternName}) diblokir pada ${req.path}.`,
+          evidence: {
+            patternName: sqliHit.patternName,
+            fieldPath: sqliHit.fieldPath,
+          },
+          requestedSeverity: 'HIGH',
+          requestId: req.requestId,
+          useGemini: false,
+          onBroadcastSse: broadcastSentinelEvent,
+        }).catch(() => undefined);
+        res.status(400).json({
+          error: 'Permintaan ditolak oleh filter keamanan input.',
+          requestId: req.requestId,
+        });
+        return;
+      }
+    }
+    next();
+  });
+
+  // Global security headers & route-level CSP/anti-clickjacking policy
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    if (IS_PROD && isHttpsRequest(req)) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    const pathOnly = req.path || '';
+    if (pathOnly.startsWith('/api/admin') || pathOnly.startsWith('/api/tech')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+
+    if (
+      pathOnly === '/admin' ||
+      pathOnly.startsWith('/admin/') ||
+      pathOnly === '/api/admin' ||
+      pathOnly.startsWith('/api/admin/')
+    ) {
+      const adminCsp = IS_PROD
+        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://lh3.googleusercontent.com https://*.googleusercontent.com; connect-src 'self' https://accounts.google.com https://www.googleapis.com https://sheets.googleapis.com; frame-src https://accounts.google.com"
+        : "frame-ancestors 'none'";
+      res.setHeader('Content-Security-Policy', adminCsp);
+      res.setHeader('X-Frame-Options', 'DENY');
+    } else if (pathOnly.startsWith('/api')) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      res.setHeader('X-Frame-Options', 'DENY');
+    } else if (pathOnly === '/') {
+      if (IS_PROD) {
+        const rootCsp =
+          "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://lh3.googleusercontent.com https://*.googleusercontent.com; connect-src 'self' https://accounts.google.com https://www.googleapis.com https://sheets.googleapis.com; frame-src https://accounts.google.com";
+        res.setHeader('Content-Security-Policy', rootCsp);
+        res.setHeader('X-Frame-Options', 'DENY');
+      } else {
+        res.removeHeader('X-Frame-Options');
+      }
+    } else if (pathOnly === '/pesan') {
+      const settings = getSystemSettings();
+      const allowed = normalizeEmbedOriginsList(settings.embedAllowedOrigins);
+      const frameAncestors =
+        allowed.length > 0
+          ? `frame-ancestors 'self' ${allowed.join(' ')}`
+          : "frame-ancestors 'self'";
+      const pesanCsp = IS_PROD
+        ? `default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; ${frameAncestors}; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'`
+        : frameAncestors;
+      res.setHeader('Content-Security-Policy', pesanCsp);
+      res.removeHeader('X-Frame-Options');
+    } else if (pathOnly === '/layanan' || pathOnly === '/bio' || pathOnly === '/lacak') {
+      const publicCsp = IS_PROD
+        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'"
         : "frame-ancestors 'self'";
-    res.setHeader('Content-Security-Policy', policy);
-    res.removeHeader('X-Frame-Options');
-  }
-  next();
-});
+      res.setHeader('Content-Security-Policy', publicCsp);
+      if (IS_PROD) res.setHeader('X-Frame-Options', 'DENY');
+    } else if (pathOnly.startsWith('/t/')) {
+      const techCsp = IS_PROD
+        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'"
+        : "frame-ancestors 'none'";
+      res.setHeader('Content-Security-Policy', techCsp);
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
+    next();
+  });
 
-function getClientIp(req: Request): string {
-  return (
-    String(req.headers['x-forwarded-for'] ?? req.ip ?? 'unknown')
-      .split(',')[0]
-      .trim() || 'unknown'
-  );
-}
-
-function getLockoutRemainingMs(
-  map: Map<string, LockoutBucket>,
-  ip: string
-): number {
-  const now = Date.now();
-  const bucket = map.get(ip);
-  if (!bucket) return 0;
-  if (bucket.lockedUntil > now) {
-    return bucket.lockedUntil - now;
+  function getClientIp(req: Request): string {
+    return req.ip || req.socket?.remoteAddress || 'unknown';
   }
-  const recent = bucket.failures.filter((ts) => now - ts < ADMIN_WINDOW_MS);
-  if (recent.length === 0) {
-    map.delete(ip);
-  } else {
-    bucket.failures = recent;
-    bucket.lockedUntil = 0;
-  }
-  return 0;
-}
-
-function recordAuthFailure(map: Map<string, LockoutBucket>, ip: string): boolean {
-  const now = Date.now();
-  const bucket = map.get(ip) ?? { failures: [], lockedUntil: 0 };
-  bucket.failures = bucket.failures.filter((ts) => now - ts < ADMIN_WINDOW_MS);
-  bucket.failures.push(now);
-  if (bucket.failures.length >= ADMIN_MAX_FAILURES) {
-    bucket.lockedUntil = now + ADMIN_LOCKOUT_MS;
-    map.set(ip, bucket);
-    return true;
-  }
-  map.set(ip, bucket);
-  return false;
-}
-
-function clearAuthLockout(map: Map<string, LockoutBucket>, ip: string) {
-  map.delete(ip);
-}
-
-function checkSlidingRateLimit(
-  buckets: Map<string, number[]>,
-  ip: string,
-  windowMs: number,
-  maxRequests: number
-): boolean {
-  const now = Date.now();
-  const prev = buckets.get(ip) ?? [];
-  const recent = prev.filter((ts) => now - ts < windowMs);
-  if (recent.length >= maxRequests) {
-    buckets.set(ip, recent);
-    return false;
-  }
-  recent.push(now);
-  buckets.set(ip, recent);
-  return true;
-}
 
 function isHttpsRequest(req: Request): boolean {
   const fwdProto = String(req.header('x-forwarded-proto') ?? '')
@@ -232,17 +426,12 @@ function readCookieValue(req: Request, name: string): string | undefined {
 
 function buildAdminCookieFlags(req: Request): string {
   const isHttps = isHttpsRequest(req);
-  const isCrossSiteIframe =
-    req.header('sec-fetch-site') === 'cross-site' ||
-    req.header('x-ksb-embedded') === '1' ||
-    !IS_PROD;
-  if (isHttps && isCrossSiteIframe) {
-    return '; Secure; SameSite=None; Partitioned';
+  if (IS_PROD) {
+    // Production never downgrades SameSite based on untrusted client headers
+    return isHttps ? '; Secure; SameSite=Strict' : '; SameSite=Lax';
   }
-  if (isHttps) {
-    return '; Secure; SameSite=Strict';
-  }
-  return '; SameSite=Lax';
+  // Non-production HTTPS (e.g., AI Studio iFrame preview) requires SameSite=None; Partitioned
+  return isHttps ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
 }
 
 function setAdminSessionCookie(
@@ -279,15 +468,19 @@ function isSameOriginMutationAllowed(req: Request): boolean {
     .toLowerCase();
   const expectedHost = fwdHost || directHost;
   const origin = req.header('origin');
-  if (origin && expectedHost) {
+  const referer = req.header('referer');
+
+  if (origin) {
+    if (!expectedHost) return false;
     try {
       const parsedOrigin = new URL(origin);
       const originHost = parsedOrigin.host.toLowerCase();
       if (originHost === expectedHost) {
         return true;
       }
-      // Behind local reverse proxies, Host may be localhost/127.0.0.1 while browser Origin is public
+      // In non-prod local dev proxies, Host may be localhost/127.0.0.1 while browser Origin is preview host
       if (
+        !IS_PROD &&
         hasCustomHeader &&
         !fwdHost &&
         (directHost.startsWith('localhost') ||
@@ -301,12 +494,44 @@ function isSameOriginMutationAllowed(req: Request): boolean {
       return false;
     }
   }
-  return hasCustomHeader || Boolean(origin && expectedHost);
+
+  if (referer && expectedHost) {
+    try {
+      const refHost = new URL(referer).host.toLowerCase();
+      if (refHost !== expectedHost) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return hasCustomHeader;
 }
 
-function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
+interface AdminAuthedRequest extends Request {
+  adminActor?: RbacActorContext;
+}
+
+function requireAdminAuth(req: AdminAuthedRequest, res: Response, next: NextFunction) {
   const cookieToken = readCookieValue(req, ADMIN_SESSION_COOKIE);
-  if (!verifyAdminSessionToken(cookieToken)) {
+  const actor = resolveAuthenticatedAdminActor(cookieToken);
+  if (!actor) {
+    sentinelMetrics.recordAuthFailure();
+    try {
+      recordSecurityAlert({
+        category: 'unauthorized_access',
+        severity: 'MEDIUM',
+        actorIp: getClientIp(req),
+        path: req.originalUrl || req.path,
+        summary: `Akses tidak terautentikasi ke endpoint admin ${req.method} ${req.originalUrl || req.path} ditolak (401).`,
+        evidence: { method: req.method, path: req.originalUrl || req.path },
+        blocked: true,
+        db: resolveSentinelDb(),
+      });
+    } catch {
+      // keep auth fail-closed
+    }
     res.status(401).json({
       error: 'Akses ditolak. Silakan masuk sebagai admin terlebih dahulu.',
     });
@@ -320,13 +545,118 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
     method !== 'OPTIONS' &&
     !isSameOriginMutationAllowed(req)
   ) {
+    try {
+      recordSecurityAlert({
+        category: 'csrf_session_abuse',
+        severity: 'HIGH',
+        actorIp: getClientIp(req),
+        actorUsername: actor.username,
+        path: req.originalUrl || req.path,
+        summary: `Validasi asal sesi (CSRF/Origin) gagal pada ${req.method} ${req.originalUrl || req.path}.`,
+        evidence: { method: req.method, role: actor.role },
+        blocked: true,
+        db: resolveSentinelDb(),
+      });
+    } catch {
+      // keep fail-closed
+    }
     res.status(403).json({
       error: 'Permintaan ditolak karena validasi asal sesi tidak sesuai.',
     });
     return;
   }
 
+  req.adminActor = actor;
   next();
+}
+
+function requirePermission(permission: RbacPermission) {
+  return (req: AdminAuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      assertAuthorized(req.adminActor, permission);
+      next();
+    } catch (err) {
+      if (err instanceof RbacAuthorizationError) {
+        if (req.adminActor) {
+          recordRbacSecurityAuditEvent({
+            actorUsername: req.adminActor.username,
+            action: 'RBAC_ACCESS_DENIED',
+            targetId: req.path,
+            summary: `Akses ditolak ke ${req.method} ${req.path}: role ${req.adminActor.role} tidak memiliki izin ${permission}.`,
+            metadata: {
+              role: req.adminActor.role,
+              permission,
+              code: err.code,
+              path: req.path,
+            },
+          });
+          const isEscalation =
+            permission === 'users.manage_roles' ||
+            err.code === 'PRIVILEGE_ESCALATION_BLOCKED' ||
+            err.code === 'SELF_ROLE_MODIFICATION_FORBIDDEN' ||
+            err.code === 'OWNER_PROTECTED';
+          try {
+            recordSecurityAlert({
+              category: isEscalation ? 'privilege_escalation' : 'unauthorized_access',
+              severity: isEscalation ? 'HIGH' : 'MEDIUM',
+              actorIp: getClientIp(req),
+              actorUsername: req.adminActor.username,
+              path: req.originalUrl || req.path,
+              summary: `RBAC menolak ${req.adminActor.username} (${req.adminActor.role}) untuk izin ${permission}.`,
+              evidence: { code: err.code, permission, role: req.adminActor.role },
+              blocked: true,
+              db: resolveSentinelDb(),
+            });
+          } catch {
+            // non-fatal
+          }
+        }
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(403).json({ error: 'Akses ditolak.' });
+    }
+  };
+}
+
+function assertReqPermission(
+  req: AdminAuthedRequest,
+  permission: RbacPermission
+): RbacActorContext {
+  try {
+    return assertAuthorized(req.adminActor, permission);
+  } catch (err) {
+    if (err instanceof RbacAuthorizationError && req.adminActor) {
+      recordRbacSecurityAuditEvent({
+        actorUsername: req.adminActor.username,
+        action: 'RBAC_ACCESS_DENIED',
+        targetId: req.path,
+        summary: `Akses ditolak ke ${req.method} ${req.path}: role ${req.adminActor.role} tidak memiliki izin ${permission}.`,
+        metadata: {
+          role: req.adminActor.role,
+          permission,
+          code: err.code,
+          path: req.path,
+        },
+      });
+      try {
+        recordSecurityAlert({
+          category: 'unauthorized_access',
+          severity: 'MEDIUM',
+          actorIp: getClientIp(req),
+          actorUsername: req.adminActor.username,
+          path: req.originalUrl || req.path,
+          summary: `RBAC menolak ${req.adminActor.username} (${req.adminActor.role}) untuk izin ${permission}.`,
+          evidence: { code: err.code, permission, role: req.adminActor.role },
+          blocked: true,
+          db: resolveSentinelDb(),
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+    throw err;
+  }
 }
 
 interface TechAuthedRequest extends Request {
@@ -344,16 +674,17 @@ function extractTechToken(req: Request): string {
   }
   const headerToken = req.header('x-tech-token');
   if (headerToken) return headerToken.trim();
-  if (typeof req.query.token === 'string' && req.query.token.trim()) {
-    return req.query.token.trim();
-  }
-  if (typeof req.body?.token === 'string' && req.body.token.trim()) {
-    return req.body.token.trim();
-  }
   return '';
 }
 
 function requireTechAuth(req: TechAuthedRequest, res: Response, next: NextFunction) {
+  if (typeof req.query.token === 'string' && req.query.token.trim() !== '') {
+    res.status(400).json({
+      error:
+        'Token akses teknisi tidak diizinkan melalui parameter URL. Gunakan header Authorization Bearer.',
+    });
+    return;
+  }
   const rawToken = extractTechToken(req);
   const verified = verifyTechAccessToken(rawToken);
   if (!verified) {
@@ -408,8 +739,43 @@ function broadcastSync(reason: string, meta?: SyncBroadcastMeta) {
   }
 }
 
+function broadcastSentinelEvent(eventType: string, data: unknown) {
+  const payload = JSON.stringify({
+    type: eventType,
+    timestamp: new Date().toISOString(),
+    payload: data,
+  });
+  for (const res of sseClients) {
+    try {
+      res.write(`data: ${payload}\n\n`);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, engine: 'sqlite-adis', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/ready', (_req: Request, res: Response) => {
+  try {
+    const db = getDb();
+    db.prepare('SELECT 1 AS ok').get();
+    fs.accessSync(getDataDir(), fs.constants.W_OK);
+    res.json({
+      ok: true,
+      sqlite: 'ok',
+      dataDirWritable: true,
+      timestamp: new Date().toISOString(),
+    });
+  } catch {
+    res.status(503).json({
+      ok: false,
+      sqlite: 'unavailable',
+      timestamp: new Date().toISOString(),
+    });
+  }
 });
 
 // =============================================================================
@@ -427,7 +793,7 @@ publicRouter.get('/services', (_req: Request, res: Response) => {
     });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Gagal memuat katalog layanan.',
+      error: IS_PROD ? 'Gagal memuat katalog layanan.' : err instanceof Error ? err.message : 'Gagal memuat katalog layanan.',
     });
   }
 });
@@ -435,10 +801,12 @@ publicRouter.get('/services', (_req: Request, res: Response) => {
 publicRouter.get('/availability', (req: Request, res: Response) => {
   try {
     const dateISO = String(req.query.date ?? '').trim();
-    const availability = getPublicAvailabilityForDate(dateISO);
+    const categoryId = String(req.query.categoryId ?? '').trim() || undefined;
+    const availability = getPublicAvailabilityForDate(dateISO, categoryId);
     res.json(availability);
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal memeriksa ketersediaan jadwal.',
     });
   }
@@ -451,14 +819,21 @@ publicRouter.post('/orders', (req: Request, res: Response) => {
     return;
   }
 
-  if (
-    !checkSlidingRateLimit(
-      publicOrderBuckets,
-      getClientIp(req),
-      PUBLIC_ORDER_WINDOW_MS,
-      PUBLIC_ORDER_MAX_REQUESTS
-    )
-  ) {
+  if (!publicOrderBuckets.check(getClientIp(req))) {
+    sentinelMetrics.recordRateLimitHit();
+    try {
+      recordSecurityAlert({
+        category: 'rate_limit_exceeded',
+        severity: 'MEDIUM',
+        actorIp: getClientIp(req),
+        path: '/api/public/orders',
+        summary: 'Rate limit pembuatan order publik terlampaui.',
+        blocked: true,
+        db: resolveSentinelDb(),
+      });
+    } catch {
+      // non-fatal
+    }
     res.status(429).json({
       error: 'Terlalu banyak permintaan dari perangkat Anda. Coba lagi 1 menit lagi.',
     });
@@ -466,7 +841,32 @@ publicRouter.post('/orders', (req: Request, res: Response) => {
   }
 
   try {
-    const order = createPublicOrderTx(req.body ?? {}, 'public_portal');
+    const body = req.body ?? {};
+    // Strict public field whitelisting (SEC-05: cannot inject isTest, status, pricing, or technicianId)
+    const order = createPublicOrderTx(
+      {
+        customerName: body.customerName,
+        customerPhone: body.customerPhone,
+        address: body.address,
+        area: body.area,
+        date: body.date,
+        time: body.time,
+        leadSource: body.leadSource,
+        campaignTag: body.campaignTag,
+        externalRef: body.externalRef,
+        idempotencyKey:
+          body.idempotencyKey ?? req.header('x-idempotency-key') ?? undefined,
+        categoryId: body.categoryId,
+        jasa: body.jasa,
+        detail: body.detail,
+        specId: body.specId,
+        conditionId: body.conditionId,
+        customServiceName: body.customServiceName,
+        notes: body.notes,
+        isTest: false,
+      },
+      'public_portal'
+    );
     broadcastSync('public_order_created', {
       orderId: order.id,
       invoiceNumber: order.invoiceNumber,
@@ -493,7 +893,8 @@ publicRouter.post('/orders', (req: Request, res: Response) => {
       message: `Pesanan diterima dengan kode lacak ${order.trackingCode}. Simpan kode ini untuk memantau progres teknisi.`,
     });
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal mengirim pesanan.',
     });
   }
@@ -506,14 +907,21 @@ publicRouter.post('/track', (req: Request, res: Response) => {
     return;
   }
 
-  if (
-    !checkSlidingRateLimit(
-      trackOrderBuckets,
-      getClientIp(req),
-      TRACK_WINDOW_MS,
-      TRACK_MAX_ATTEMPTS
-    )
-  ) {
+  if (!trackOrderBuckets.check(getClientIp(req))) {
+    sentinelMetrics.recordRateLimitHit();
+    try {
+      recordSecurityAlert({
+        category: 'rate_limit_exceeded',
+        severity: 'MEDIUM',
+        actorIp: getClientIp(req),
+        path: '/api/public/track',
+        summary: 'Rate limit pelacakan order publik terlampaui.',
+        blocked: true,
+        db: resolveSentinelDb(),
+      });
+    } catch {
+      // non-fatal
+    }
     res.status(429).json({
       error: 'Terlalu banyak percobaan pelacakan. Tunggu 1 menit lalu coba lagi.',
     });
@@ -533,6 +941,54 @@ publicRouter.post('/track', (req: Request, res: Response) => {
   res.json({ ok: true, order: tracked });
 });
 
+publicRouter.post('/telemetry/client-error', async (req: CorrelatedRequest, res: Response) => {
+  if (!clientTelemetryBuckets.check(getClientIp(req))) {
+    sentinelMetrics.recordRateLimitHit();
+    res.status(429).json({ error: 'Terlalu banyak laporan telemetri error.' });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
+  if (!rawMessage) {
+    res.status(400).json({ error: 'Pesan error wajib disertakan.' });
+    return;
+  }
+
+  const source = sanitizeTelemetryString(String(body.source ?? 'ErrorBoundary'), 60);
+  const route = sanitizeTelemetryString(String(body.route ?? '/'), 160);
+  const stackSummary = typeof body.stack === 'string' ? body.stack.slice(0, 3000) : null;
+
+  try {
+    const result = await reportAndHandleIncident({
+      sourceLayer: 'frontend_react',
+      affectedModule: `frontend:${route}`,
+      errorCode: source,
+      errorMessage: rawMessage.slice(0, 1000),
+      stackSummary,
+      evidence: {
+        route,
+        source,
+        userAgent: sanitizeTelemetryString(String(req.header('user-agent') ?? ''), 120),
+      },
+      requestedSeverity: 'LOW',
+      requestId: req.requestId,
+      autoRemediate: true,
+      useGemini: false,
+      onBroadcastSse: broadcastSentinelEvent,
+    });
+    res.status(201).json({
+      ok: true,
+      incidentId: result.incident.id,
+      status: result.incident.status,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal merekam laporan error frontend.',
+    });
+  }
+});
+
 publicRouter.use((_req: Request, res: Response) => {
   res.status(404).json({ error: 'Endpoint publik tidak ditemukan.' });
 });
@@ -543,14 +999,7 @@ app.use('/api/public', publicRouter);
 // 2. WEBHOOK ENDPOINT (/api/webhooks/leads) — Constant-time secret & idempotency
 // =============================================================================
 app.post('/api/webhooks/leads', (req: Request, res: Response) => {
-  if (
-    !checkSlidingRateLimit(
-      webhookBuckets,
-      getClientIp(req),
-      WEBHOOK_WINDOW_MS,
-      WEBHOOK_MAX_REQUESTS
-    )
-  ) {
+  if (!webhookBuckets.check(getClientIp(req))) {
     res.status(429).json({
       error: 'Terlalu banyak permintaan webhook. Coba lagi 1 menit lagi.',
     });
@@ -628,7 +1077,8 @@ app.post('/api/webhooks/leads', (req: Request, res: Response) => {
       status: result.order.status,
     });
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal memproses webhook lead.',
     });
   }
@@ -657,14 +1107,7 @@ techRouter.get('/task', (req: TechAuthedRequest, res: Response) => {
 });
 
 techRouter.post('/task', (req: TechAuthedRequest, res: Response) => {
-  if (
-    !checkSlidingRateLimit(
-      techTaskBuckets,
-      getClientIp(req),
-      TECH_WINDOW_MS,
-      TECH_MAX_REQUESTS
-    )
-  ) {
+  if (!techTaskBuckets.check(getClientIp(req))) {
     res.status(429).json({
       error: 'Terlalu banyak pembaruan dari perangkat Anda. Coba lagi sebentar.',
     });
@@ -682,9 +1125,11 @@ techRouter.post('/task', (req: TechAuthedRequest, res: Response) => {
       expiresAt: verified.expiresAt,
     });
     broadcastSync('tech_task_updated');
+    void processSheetsQueueTick(false);
     res.json({ ok: true, task });
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal menyimpan laporan lapangan.',
     });
   }
@@ -714,14 +1159,7 @@ techRouter.get('/orders/:orderId', (req: TechAuthedRequest, res: Response) => {
 });
 
 function handleTechOrderUpdate(req: TechAuthedRequest, res: Response) {
-  if (
-    !checkSlidingRateLimit(
-      techTaskBuckets,
-      getClientIp(req),
-      TECH_WINDOW_MS,
-      TECH_MAX_REQUESTS
-    )
-  ) {
+  if (!techTaskBuckets.check(getClientIp(req))) {
     res.status(429).json({
       error: 'Terlalu banyak pembaruan dari perangkat Anda. Coba lagi sebentar.',
     });
@@ -749,7 +1187,8 @@ function handleTechOrderUpdate(req: TechAuthedRequest, res: Response) {
     void processSheetsQueueTick(false);
     res.json({ ok: true, task });
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal memperbarui progres tugas.',
     });
   }
@@ -757,6 +1196,167 @@ function handleTechOrderUpdate(req: TechAuthedRequest, res: Response) {
 
 techRouter.patch('/orders/:orderId', handleTechOrderUpdate);
 techRouter.post('/orders/:orderId', handleTechOrderUpdate);
+
+techRouter.get('/orders/:orderId/media', (req: TechAuthedRequest, res: Response) => {
+  const verified = req.techAuth!;
+  const requestedOrderId = String(req.params.orderId ?? '').trim();
+  if (requestedOrderId !== verified.orderId) {
+    res.status(403).json({
+      error: 'Akses ditolak: token teknisi hanya berlaku untuk 1 order yang ditugaskan.',
+    });
+    return;
+  }
+  try {
+    const db = getDb();
+    res.json({ ok: true, media: listOrderMediaMetadata(db, verified.orderId) });
+  } catch (err) {
+    const statusCode = err instanceof UploadValidationError ? err.statusCode : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal memuat daftar media order.',
+    });
+  }
+});
+
+techRouter.post('/orders/:orderId/media', async (req: TechAuthedRequest, res: Response) => {
+  if (!techTaskBuckets.check(getClientIp(req))) {
+    res.status(429).json({
+      error: 'Terlalu banyak pembaruan dari perangkat Anda. Coba lagi sebentar.',
+    });
+    return;
+  }
+  const verified = req.techAuth!;
+  const requestedOrderId = String(req.params.orderId ?? '').trim();
+  if (requestedOrderId !== verified.orderId) {
+    res.status(403).json({
+      error: 'Akses ditolak: token teknisi hanya berlaku untuk 1 order yang ditugaskan.',
+    });
+    return;
+  }
+
+  try {
+    const parsed = await parseMultipartRequest(req);
+    if (parsed.files.length === 0) {
+      res.status(400).json({ error: 'Minimal 1 file foto wajib dilampirkan.' });
+      return;
+    }
+
+    const bucketRaw = String(parsed.fields.bucket ?? 'before').trim();
+    if (bucketRaw !== 'before' && bucketRaw !== 'after') {
+      res.status(400).json({
+        error: 'Teknisi hanya dapat mengunggah foto ke bucket before atau after.',
+      });
+      return;
+    }
+
+    const db = getDb();
+    const orderExists = db
+      .prepare('SELECT id FROM service_orders WHERE id = ?')
+      .get(verified.orderId) as { id: string } | undefined;
+    if (!orderExists) {
+      res.status(404).json({ error: 'Order tidak ditemukan.' });
+      return;
+    }
+
+    const provider = resolveActiveStorageProvider(getDataDir());
+    const uploaded: StoredMediaMetadata[] = [];
+
+    for (const file of parsed.files) {
+      const meta = await storeValidatedOrderMedia({
+        db,
+        provider,
+        upload: {
+          orderId: verified.orderId,
+          bucket: bucketRaw as MediaBucket,
+          mimeType: file.mimeType,
+          originalFilename: file.originalFilename,
+          buffer: file.buffer,
+          actor: {
+            actorType: 'technician',
+            actorId: verified.technicianId,
+            assignedOrderId: verified.orderId,
+          },
+        },
+      });
+      uploaded.push(meta);
+    }
+
+    db.prepare(
+      `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
+       VALUES (?, 'order', ?, 'TECH_MEDIA_UPLOADED', ?, ?, ?)`
+    ).run(
+      new Date().toISOString(),
+      verified.orderId,
+      `tech:${verified.technicianId}`,
+      `Teknisi mengunggah ${uploaded.length} file media (${bucketRaw}) pada order ${verified.orderId}.`,
+      JSON.stringify({
+        bucket: bucketRaw,
+        mediaIds: uploaded.map((u) => u.id),
+      })
+    );
+
+    broadcastSync('tech_task_updated', { orderId: verified.orderId });
+    res.status(201).json({
+      ok: true,
+      uploaded,
+      media: listOrderMediaMetadata(db, verified.orderId),
+    });
+  } catch (err) {
+    const statusCode =
+      err instanceof MultipartParseError || err instanceof UploadValidationError
+        ? err.statusCode
+        : err instanceof CloudStorageUnconfiguredError
+          ? 503
+          : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal mengunggah foto lapangan.',
+    });
+  }
+});
+
+techRouter.get('/media/:mediaId', async (req: TechAuthedRequest, res: Response) => {
+  const verified = req.techAuth!;
+  const mediaId = String(req.params.mediaId ?? '').trim();
+  try {
+    const db = getDb();
+    const meta = getOrderMediaById(db, mediaId);
+    if (!meta) {
+      res.status(404).json({ error: 'File media tidak ditemukan.' });
+      return;
+    }
+    if (meta.orderId !== verified.orderId) {
+      res.status(403).json({
+        error: 'Akses ditolak: token teknisi tidak boleh membaca media milik order lain.',
+      });
+      return;
+    }
+
+    const provider = resolveActiveStorageProvider(getDataDir());
+    const bin = await provider.getObject(meta.storageKey);
+    if (!bin) {
+      res.status(404).json({ error: 'Objek biner media tidak ditemukan di penyimpanan.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', meta.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${meta.originalFilename.replace(/"/g, '')}"`
+    );
+    res.send(bin);
+  } catch (err) {
+    const statusCode =
+      err instanceof UploadValidationError
+        ? err.statusCode
+        : err instanceof CloudStorageUnconfiguredError
+          ? 503
+          : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal membaca file media.',
+    });
+  }
+});
 
 techRouter.use((_req: Request, res: Response) => {
   res.status(404).json({ error: 'Endpoint teknisi tidak ditemukan.' });
@@ -773,10 +1373,17 @@ const adminRouter = express.Router();
 adminRouter.get('/auth/status', (req: Request, res: Response) => {
   try {
     const cookieToken = readCookieValue(req, ADMIN_SESSION_COOKIE);
-    const status = getAuthStatusSummary(cookieToken);
+    const status = getAuthStatusSummary(cookieToken, IS_PROD);
     res.json({
       authenticated: status.authenticated,
       needsSetup: status.needsSetup,
+      requiresBootstrapToken: status.requiresBootstrapToken,
+      ...(status.rbacEnabled || status.authenticated
+        ? {
+            rbacEnabled: status.rbacEnabled,
+            currentOperator: status.currentOperator,
+          }
+        : {}),
     });
   } catch {
     res.status(500).json({ error: 'Gagal memeriksa status sesi.' });
@@ -785,7 +1392,7 @@ adminRouter.get('/auth/status', (req: Request, res: Response) => {
 
 adminRouter.post('/auth/setup', (req: Request, res: Response) => {
   const ip = getClientIp(req);
-  const lockRemaining = getLockoutRemainingMs(adminSetupLockouts, ip);
+  const lockRemaining = adminSetupLockouts.getLockoutRemainingMs(ip);
   if (lockRemaining > 0) {
     res.status(429).json({
       error: 'Terlalu banyak percobaan gagal. Silakan coba lagi setelah 15 menit.',
@@ -794,17 +1401,23 @@ adminRouter.post('/auth/setup', (req: Request, res: Response) => {
   }
   try {
     const remember = req.body?.remember === true;
+    const bootstrapToken = String(
+      req.header('x-ksb-bootstrap-token') ?? req.body?.bootstrapToken ?? ''
+    );
     const result = claimInitialAdminPasscode(
       String(req.body?.passcode ?? ''),
-      remember
+      remember,
+      { bootstrapToken, isProd: IS_PROD }
     );
-    clearAuthLockout(adminSetupLockouts, ip);
-    clearAuthLockout(adminLoginLockouts, ip);
+    adminSetupLockouts.clear(ip);
+    adminLoginLockouts.clear(ip);
     setAdminSessionCookie(req, res, result.token, result.isPersistent);
     res.status(201).json({ ok: true });
   } catch (err) {
-    recordAuthFailure(adminSetupLockouts, ip);
-    res.status(400).json({
+    adminSetupLockouts.recordFailure(ip);
+    const statusCode =
+      err instanceof AdminBootstrapAuthError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal mengatur passcode.',
     });
   }
@@ -812,8 +1425,23 @@ adminRouter.post('/auth/setup', (req: Request, res: Response) => {
 
 adminRouter.post('/auth/login', (req: Request, res: Response) => {
   const ip = getClientIp(req);
-  const lockRemaining = getLockoutRemainingMs(adminLoginLockouts, ip);
+  const lockRemaining = adminLoginLockouts.getLockoutRemainingMs(ip);
   if (lockRemaining > 0) {
+    sentinelMetrics.recordRateLimitHit();
+    try {
+      recordSecurityAlert({
+        category: 'brute_force',
+        severity: 'HIGH',
+        actorIp: ip,
+        actorUsername: String(req.body?.username ?? '').trim() || null,
+        path: '/api/admin/auth/login',
+        summary: 'Percobaan login admin ditolak karena IP sedang terkunci (brute-force lockout).',
+        blocked: true,
+        db: resolveSentinelDb(),
+      });
+    } catch {
+      // non-fatal
+    }
     const mins = Math.max(1, Math.ceil(lockRemaining / 60000));
     res.status(429).json({
       error: `Akses diblokir sementara selama ${mins} menit karena terlalu banyak percobaan.`,
@@ -822,16 +1450,61 @@ adminRouter.post('/auth/login', (req: Request, res: Response) => {
   }
   try {
     const remember = req.body?.remember === true;
+    const username = String(req.body?.username ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    if (username) {
+      const result = loginOperatorWithCredentials(username, password, remember);
+      adminLoginLockouts.clear(ip);
+      setAdminSessionCookie(req, res, result.token, result.isPersistent);
+      res.json({ ok: true, operator: result.operator });
+      return;
+    }
+
     const result = loginAdminWithPasscode(
       String(req.body?.passcode ?? ''),
       remember
     );
-    clearAuthLockout(adminLoginLockouts, ip);
+    adminLoginLockouts.clear(ip);
     setAdminSessionCookie(req, res, result.token, result.isPersistent);
     res.json({ ok: true });
-  } catch {
-    recordAuthFailure(adminLoginLockouts, ip);
-    res.status(401).json({ error: 'Passcode salah' });
+  } catch (err) {
+    sentinelMetrics.recordAuthFailure();
+    const lockedNow = adminLoginLockouts.recordFailure(ip);
+    try {
+      const attemptedUser = String(req.body?.username ?? '').trim() || null;
+      const sentinelDb = resolveSentinelDb();
+      recordSecurityAlert({
+        category: lockedNow ? 'brute_force' : 'suspicious_login',
+        severity: lockedNow ? 'HIGH' : 'LOW',
+        actorIp: ip,
+        actorUsername: attemptedUser,
+        path: '/api/admin/auth/login',
+        summary: lockedNow
+          ? 'Brute-force login terdeteksi: ambang gagal login tercapai, IP dikunci 15 menit.'
+          : 'Percobaan login admin gagal.',
+        evidence: { lockedNow },
+        blocked: true,
+        db: sentinelDb,
+      });
+      if (lockedNow) {
+        void reportAndHandleIncident({
+          sourceLayer: 'auth_session',
+          affectedModule: '/api/admin/auth/login',
+          errorCode: 'BRUTE_FORCE_LOCKOUT',
+          errorMessage: 'Brute-force login terdeteksi dan IP dikunci sementara selama 15 menit.',
+          requestedSeverity: 'HIGH',
+          useGemini: false,
+          onBroadcastSse: broadcastSentinelEvent,
+        }).catch(() => undefined);
+      }
+    } catch {
+      // non-fatal
+    }
+    const statusCode =
+      err instanceof AdminBootstrapAuthError ? err.statusCode : 401;
+    res.status(statusCode).json({
+      error: err instanceof AdminBootstrapAuthError ? err.message : 'Passcode salah',
+    });
   }
 });
 
@@ -850,6 +1523,15 @@ adminRouter.post('/auth/logout', (req: Request, res: Response) => {
 });
 
 adminRouter.post('/auth/change-password', (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  const lockRemaining = adminChangePassLockouts.getLockoutRemainingMs(ip);
+  if (lockRemaining > 0) {
+    const mins = Math.max(1, Math.ceil(lockRemaining / 60000));
+    res.status(429).json({
+      error: `Terlalu banyak percobaan ubah passcode gagal. Coba lagi dalam ${mins} menit.`,
+    });
+    return;
+  }
   try {
     const remember = req.body?.remember === true;
     const result = changeAdminPasscode(
@@ -857,16 +1539,149 @@ adminRouter.post('/auth/change-password', (req: Request, res: Response) => {
       String(req.body?.newPasscode ?? ''),
       remember
     );
+    adminChangePassLockouts.clear(ip);
     setAdminSessionCookie(req, res, result.token, result.isPersistent);
     res.json({ ok: true });
   } catch (err) {
+    adminChangePassLockouts.recordFailure(ip);
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Gagal mengganti passcode.',
     });
   }
 });
 
-adminRouter.get('/events', (req: Request, res: Response) => {
+adminRouter.get(
+  '/operators',
+  requirePermission('users.manage_roles'),
+  (req: AdminAuthedRequest, res: Response) => {
+    try {
+      res.json({ ok: true, operators: listOperatorUsers(req.adminActor) });
+    } catch (err) {
+      const statusCode =
+        err instanceof RbacAuthorizationError || err instanceof AdminBootstrapAuthError
+          ? err.statusCode
+          : 400;
+      res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat daftar operator.',
+        ...(err instanceof RbacAuthorizationError ? { code: err.code } : {}),
+      });
+    }
+  }
+);
+
+adminRouter.post(
+  '/operators',
+  requirePermission('users.manage_roles'),
+  (req: AdminAuthedRequest, res: Response) => {
+    try {
+      const operator = createOperatorUserTx(req.adminActor, {
+        username: String(req.body?.username ?? ''),
+        displayName: String(req.body?.displayName ?? ''),
+        role: String(req.body?.role ?? '') as RbacRole,
+        password: String(req.body?.password ?? ''),
+      });
+      res.status(201).json({
+        ok: true,
+        operator,
+        operators: listOperatorUsers(req.adminActor),
+      });
+    } catch (err) {
+      const statusCode =
+        err instanceof RbacAuthorizationError || err instanceof AdminBootstrapAuthError
+          ? err.statusCode
+          : 400;
+      res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'Gagal membuat akun operator.',
+        ...(err instanceof RbacAuthorizationError ? { code: err.code } : {}),
+      });
+    }
+  }
+);
+
+adminRouter.patch(
+  '/operators/:id/role',
+  requirePermission('users.manage_roles'),
+  (req: AdminAuthedRequest, res: Response) => {
+    try {
+      const operator = updateOperatorRoleTx(
+        req.adminActor,
+        String(req.params.id ?? '').trim(),
+        String(req.body?.role ?? '').trim() as RbacRole
+      );
+      res.json({
+        ok: true,
+        operator,
+        operators: listOperatorUsers(req.adminActor),
+      });
+    } catch (err) {
+      const statusCode =
+        err instanceof RbacAuthorizationError || err instanceof AdminBootstrapAuthError
+          ? err.statusCode
+          : 400;
+      res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'Gagal mengubah role operator.',
+        ...(err instanceof RbacAuthorizationError ? { code: err.code } : {}),
+      });
+    }
+  }
+);
+
+adminRouter.patch(
+  '/operators/:id/active',
+  requirePermission('users.manage_roles'),
+  (req: AdminAuthedRequest, res: Response) => {
+    try {
+      const operator = setOperatorActiveTx(
+        req.adminActor,
+        String(req.params.id ?? '').trim(),
+        Boolean(req.body?.isActive)
+      );
+      res.json({
+        ok: true,
+        operator,
+        operators: listOperatorUsers(req.adminActor),
+      });
+    } catch (err) {
+      const statusCode =
+        err instanceof RbacAuthorizationError || err instanceof AdminBootstrapAuthError
+          ? err.statusCode
+          : 400;
+      res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'Gagal mengubah status aktif operator.',
+        ...(err instanceof RbacAuthorizationError ? { code: err.code } : {}),
+      });
+    }
+  }
+);
+
+adminRouter.post(
+  '/operators/:id/revoke-sessions',
+  requirePermission('users.manage_roles'),
+  (req: AdminAuthedRequest, res: Response) => {
+    try {
+      const result = revokeOperatorSessionsTx(
+        req.adminActor,
+        String(req.params.id ?? '').trim()
+      );
+      res.json({
+        ok: true,
+        ...result,
+        operators: listOperatorUsers(req.adminActor),
+      });
+    } catch (err) {
+      const statusCode =
+        err instanceof RbacAuthorizationError || err instanceof AdminBootstrapAuthError
+          ? err.statusCode
+          : 400;
+      res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'Gagal mencabut sesi operator.',
+        ...(err instanceof RbacAuthorizationError ? { code: err.code } : {}),
+      });
+    }
+  }
+);
+
+adminRouter.get('/events', requirePermission('orders.read'), (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -892,16 +1707,26 @@ adminRouter.get('/events', (req: Request, res: Response) => {
   });
 });
 
-adminRouter.get('/bootstrap', (_req: Request, res: Response) => {
+adminRouter.get('/bootstrap', requirePermission('orders.read'), (req: AdminAuthedRequest, res: Response) => {
   try {
+    const canViewFinancials = hasPermission(req.adminActor, 'orders.view_financials');
+    const canReadAudit = hasPermission(req.adminActor, 'audit.read');
+    const rawOrders = getAllOrders();
+    const orders = canViewFinancials
+      ? rawOrders
+      : rawOrders.map((o) => ({ ...o, operationalCost: 0, technicianFee: 0 }));
+
     res.json({
-      orders: getAllOrders(),
+      orders,
       tariffs: getAllTariffs(),
       technicians: getAllTechnicians(),
-      auditEvents: getAuditEvents(50),
-      adisReport: runAdisAudit(),
+      auditEvents: canReadAudit ? getAuditEvents(50) : [],
+      adisReport: canReadAudit ? runAdisAudit() : null,
       settings: getSystemSettings(),
       sheetsMirror: getSheetsMirrorStatus(),
+      currentOperator: req.adminActor
+        ? { userId: req.adminActor.userId, username: req.adminActor.username, role: req.adminActor.role }
+        : null,
     });
   } catch (err) {
     res.status(500).json({
@@ -910,7 +1735,7 @@ adminRouter.get('/bootstrap', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.get('/settings', (_req: Request, res: Response) => {
+adminRouter.get('/settings', requirePermission('integrations.manage'), (_req: Request, res: Response) => {
   try {
     res.json({ settings: getSystemSettings() });
   } catch (err) {
@@ -920,11 +1745,25 @@ adminRouter.get('/settings', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.put('/settings', (req: Request, res: Response) => {
+adminRouter.put('/settings', requirePermission('integrations.manage'), (req: Request, res: Response) => {
   try {
+    const body = req.body ?? {};
     const updated = updateSystemSettingsTx({
-      publicBaseUrl: req.body?.publicBaseUrl,
-      embedAllowedOrigins: req.body?.embedAllowedOrigins,
+      publicBaseUrl: body.publicBaseUrl,
+      embedAllowedOrigins: body.embedAllowedOrigins,
+      bookingMaxDaysAhead: body.bookingMaxDaysAhead,
+      closedWeekdays: body.closedWeekdays,
+      holidayDatesISO: body.holidayDatesISO,
+      maxOrdersPerTechPerDay: body.maxOrdersPerTechPerDay,
+      enforceTechSpecialtyFilter: body.enforceTechSpecialtyFilter,
+      dpCancellationPolicy: body.dpCancellationPolicy,
+      lunasSurveyDeductionIdr: body.lunasSurveyDeductionIdr,
+      requireRefundReference: body.requireRefundReference,
+      invoiceFormat: body.invoiceFormat,
+      auditRetentionDays: body.auditRetentionDays,
+      backupRetentionDays: body.backupRetentionDays,
+      preRestoreRetentionDays: body.preRestoreRetentionDays,
+      mediaRetentionDays: body.mediaRetentionDays,
     });
     broadcastSync('settings_updated');
     res.json({
@@ -939,9 +1778,14 @@ adminRouter.put('/settings', (req: Request, res: Response) => {
   }
 });
 
-adminRouter.get('/orders', (_req: Request, res: Response) => {
+adminRouter.get('/orders', requirePermission('orders.read'), (req: AdminAuthedRequest, res: Response) => {
   try {
-    res.json({ orders: getAllOrders() });
+    const canViewFinancials = hasPermission(req.adminActor, 'orders.view_financials');
+    const rawOrders = getAllOrders();
+    const orders = canViewFinancials
+      ? rawOrders
+      : rawOrders.map((o) => ({ ...o, operationalCost: 0, technicianFee: 0 }));
+    res.json({ orders });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Gagal memuat daftar order.',
@@ -949,8 +1793,16 @@ adminRouter.get('/orders', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.post('/orders', (req: Request, res: Response) => {
+adminRouter.post('/orders', (req: AdminAuthedRequest, res: Response) => {
   try {
+    const isEdit = Boolean(req.body?.id);
+    assertReqPermission(req, isEdit ? 'orders.edit' : 'orders.create');
+    if (req.body?.status === 'Dibatalkan') {
+      assertReqPermission(req, 'orders.cancel');
+    }
+    if (Number(req.body?.paidAmount ?? 0) > 0 || req.body?.paymentStatus === 'Lunas' || req.body?.paymentStatus === 'DP') {
+      assertReqPermission(req, 'orders.payment_record');
+    }
     const saved = upsertOrderTx(req.body);
     broadcastSync('order_upsert');
     void processSheetsQueueTick(false);
@@ -961,16 +1813,22 @@ adminRouter.post('/orders', (req: Request, res: Response) => {
       adisReport: runAdisAudit(),
     });
   } catch (err) {
-    res.status(400).json({
+    if (err instanceof RbacAuthorizationError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal menyimpan order.',
     });
   }
 });
 
-adminRouter.patch('/orders/:id/status', (req: Request, res: Response) => {
+adminRouter.patch('/orders/:id/status', (req: AdminAuthedRequest, res: Response) => {
   try {
     const orderId = String(req.params.id ?? '');
     const status = req.body?.status as OrderStatus;
+    assertReqPermission(req, status === 'Dibatalkan' ? 'orders.cancel' : 'orders.edit');
     updateOrderStatusTx(orderId, status);
     broadcastSync('order_status');
     void processSheetsQueueTick(false);
@@ -980,13 +1838,18 @@ adminRouter.patch('/orders/:id/status', (req: Request, res: Response) => {
       adisReport: runAdisAudit(),
     });
   } catch (err) {
-    res.status(400).json({
+    if (err instanceof RbacAuthorizationError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal mengubah status order.',
     });
   }
 });
 
-adminRouter.patch('/orders/:id/payment', (req: Request, res: Response) => {
+adminRouter.patch('/orders/:id/payment', requirePermission('orders.payment_record'), (req: AdminAuthedRequest, res: Response) => {
   try {
     const orderId = String(req.params.id ?? '');
     const paymentStatus = req.body?.paymentStatus as PaymentStatus;
@@ -996,7 +1859,8 @@ adminRouter.patch('/orders/:id/payment', (req: Request, res: Response) => {
       orderId,
       paymentStatus,
       paymentMethod,
-      paidAmount
+      paidAmount,
+      req.adminActor?.username ?? 'admin'
     );
     broadcastSync('order_payment');
     void processSheetsQueueTick(false);
@@ -1007,13 +1871,351 @@ adminRouter.patch('/orders/:id/payment', (req: Request, res: Response) => {
       adisReport: runAdisAudit(),
     });
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    if (statusCode === 409) {
+      const msg = err instanceof Error ? err.message : 'Konflik integritas pembayaran order.';
+      try {
+        recordSecurityAlert({
+          category: 'suspicious_payment_modification',
+          severity: 'HIGH',
+          actorIp: getClientIp(req),
+          actorUsername: req.adminActor?.username ?? null,
+          path: req.path,
+          summary: `Modifikasi pembayaran berisiko ditolak (409): ${msg}`,
+          evidence: { orderId: req.params.id },
+          blocked: true,
+          db: resolveSentinelDb(),
+        });
+      } catch {
+        // non-fatal
+      }
+      void reportAndHandleIncident({
+        sourceLayer: 'payment_invoice',
+        affectedModule: 'payment_ledger',
+        errorCode: 'PAYMENT_CONFLICT_409',
+        errorMessage: msg,
+        requestedSeverity: 'HIGH',
+        useGemini: false,
+        onBroadcastSse: broadcastSentinelEvent,
+      }).catch(() => undefined);
+    }
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal memperbarui pembayaran order.',
     });
   }
 });
 
-adminRouter.post('/orders/:id/rotate-tech-token', (req: Request, res: Response) => {
+adminRouter.get('/orders/:id/ledger', requirePermission('orders.view_financials'), (req: Request, res: Response) => {
+  try {
+    const orderId = String(req.params.id ?? '').trim();
+    const data = getOrderLedgerSummaryTx(orderId);
+    res.json({ ok: true, ...data });
+  } catch (err) {
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal membaca ledger pembayaran order.',
+    });
+  }
+});
+
+adminRouter.post('/orders/:id/ledger', (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const orderId = String(req.params.id ?? '').trim();
+    const body = req.body ?? {};
+    const txType = String(body.transactionType ?? '').trim() as LedgerTransactionType;
+    const isRefundOrAdjustment =
+      txType === 'REFUND' ||
+      txType === 'REVERSAL' ||
+      txType === 'ADJUSTMENT_PLUS' ||
+      txType === 'ADJUSTMENT_MINUS';
+    const actor = assertReqPermission(
+      req,
+      isRefundOrAdjustment ? 'orders.refund_approve' : 'orders.payment_record'
+    );
+
+    const idempotencyKey =
+      String(
+        req.header('idempotency-key') ??
+          req.header('x-idempotency-key') ??
+          body.idempotencyKey ??
+          ''
+      ).trim() || null;
+
+    const result = recordOrderLedgerMutationTx({
+      orderId,
+      transactionType: txType,
+      amount: Number(body.amount),
+      paymentMethod: body.paymentMethod as PaymentMethod,
+      notes: body.notes !== undefined ? String(body.notes) : '',
+      referenceTransactionId: body.referenceTransactionId
+        ? String(body.referenceTransactionId).trim()
+        : null,
+      createdBy: actor.username,
+      idempotencyKey,
+      metadata:
+        body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+          ? (body.metadata as Record<string, unknown>)
+          : { via: 'api_admin_ledger', role: actor.role },
+    });
+
+    if (!result.duplicate) {
+      broadcastSync('order_payment', { orderId });
+      void processSheetsQueueTick(false);
+    }
+
+    res.status(result.duplicate ? 200 : 201).json({
+      ok: true,
+      duplicate: result.duplicate,
+      transaction: result.transaction,
+      summary: result.summary,
+      transactions: result.transactions,
+      auditEvents: getAuditEvents(50),
+      adisReport: runAdisAudit(),
+    });
+  } catch (err) {
+    if (err instanceof RbacAuthorizationError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    if (statusCode === 409) {
+      const msg = err instanceof Error ? err.message : 'Konflik integritas ledger pembayaran.';
+      try {
+        recordSecurityAlert({
+          category: 'suspicious_payment_modification',
+          severity: 'HIGH',
+          actorIp: getClientIp(req),
+          actorUsername: req.adminActor?.username ?? null,
+          path: req.path,
+          summary: `Modifikasi pembayaran/ledger berisiko ditolak (409): ${msg}`,
+          evidence: { orderId: req.params.id },
+          blocked: true,
+          db: resolveSentinelDb(),
+        });
+      } catch {
+        // non-fatal
+      }
+      void reportAndHandleIncident({
+        sourceLayer: 'payment_invoice',
+        affectedModule: 'payment_ledger',
+        errorCode: 'PAYMENT_CONFLICT_409',
+        errorMessage: msg,
+        requestedSeverity: 'HIGH',
+        useGemini: false,
+        onBroadcastSse: broadcastSentinelEvent,
+      }).catch(() => undefined);
+    }
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal mencatat transaksi ledger pembayaran.',
+    });
+  }
+});
+
+adminRouter.get('/reconciliation', requirePermission('orders.view_financials'), (_req: Request, res: Response) => {
+  try {
+    const report = getFinancialReconciliationTx();
+    res.json({ ok: true, report });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal menjalankan rekonsiliasi keuangan.',
+    });
+  }
+});
+
+adminRouter.get('/orders/:id/media', requirePermission('orders.read'), (req: Request, res: Response) => {
+  try {
+    const orderId = String(req.params.id ?? '').trim();
+    const db = getDb();
+    res.json({ ok: true, media: listOrderMediaMetadata(db, orderId) });
+  } catch (err) {
+    const statusCode = err instanceof UploadValidationError ? err.statusCode : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal memuat media order.',
+    });
+  }
+});
+
+adminRouter.post('/orders/:id/media', requirePermission('orders.edit'), async (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const orderId = String(req.params.id ?? '').trim();
+    const db = getDb();
+    const orderExists = db
+      .prepare('SELECT id FROM service_orders WHERE id = ?')
+      .get(orderId) as { id: string } | undefined;
+    if (!orderExists) {
+      res.status(404).json({ error: 'Order tidak ditemukan.' });
+      return;
+    }
+
+    const parsed = await parseMultipartRequest(req);
+    if (parsed.files.length === 0) {
+      res.status(400).json({ error: 'Minimal 1 file gambar wajib dilampirkan.' });
+      return;
+    }
+
+    const bucketRaw = String(parsed.fields.bucket ?? 'before').trim();
+    if (bucketRaw !== 'before' && bucketRaw !== 'after' && bucketRaw !== 'document') {
+      res.status(400).json({
+        error: 'Bucket media harus bernilai before, after, atau document.',
+      });
+      return;
+    }
+
+    const provider = resolveActiveStorageProvider(getDataDir());
+    const uploaded: StoredMediaMetadata[] = [];
+    const actorUsername = req.adminActor?.username ?? 'admin';
+
+    for (const file of parsed.files) {
+      const meta = await storeValidatedOrderMedia({
+        db,
+        provider,
+        upload: {
+          orderId,
+          bucket: bucketRaw as MediaBucket,
+          mimeType: file.mimeType,
+          originalFilename: file.originalFilename,
+          buffer: file.buffer,
+          actor: {
+            actorType: 'admin',
+            actorId: actorUsername,
+          },
+        },
+      });
+      uploaded.push(meta);
+    }
+
+    db.prepare(
+      `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
+       VALUES (?, 'order', ?, 'ORDER_MEDIA_UPLOADED', ?, ?, ?)`
+    ).run(
+      new Date().toISOString(),
+      orderId,
+      actorUsername,
+      `Operator mengunggah ${uploaded.length} file media (${bucketRaw}) pada order ${orderId}.`,
+      JSON.stringify({
+        bucket: bucketRaw,
+        mediaIds: uploaded.map((u) => u.id),
+      })
+    );
+
+    broadcastSync('order_media_updated', { orderId });
+    res.status(201).json({
+      ok: true,
+      uploaded,
+      media: listOrderMediaMetadata(db, orderId),
+    });
+  } catch (err) {
+    const statusCode =
+      err instanceof MultipartParseError || err instanceof UploadValidationError
+        ? err.statusCode
+        : err instanceof CloudStorageUnconfiguredError
+          ? 503
+          : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal mengunggah media order.',
+    });
+  }
+});
+
+adminRouter.get('/media/:mediaId', requirePermission('orders.read'), async (req: Request, res: Response) => {
+  try {
+    const mediaId = String(req.params.mediaId ?? '').trim();
+    const db = getDb();
+    const meta = getOrderMediaById(db, mediaId);
+    if (!meta) {
+      res.status(404).json({ error: 'Media order tidak ditemukan.' });
+      return;
+    }
+
+    const provider = resolveActiveStorageProvider(getDataDir());
+    const bin = await provider.getObject(meta.storageKey);
+    if (!bin) {
+      res.status(404).json({ error: 'Objek biner media tidak ditemukan di penyimpanan.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', meta.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${meta.originalFilename.replace(/"/g, '')}"`
+    );
+    res.send(bin);
+  } catch (err) {
+    const statusCode =
+      err instanceof UploadValidationError
+        ? err.statusCode
+        : err instanceof CloudStorageUnconfiguredError
+          ? 503
+          : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal mengambil file media.',
+    });
+  }
+});
+
+adminRouter.delete('/media/:mediaId', requirePermission('orders.edit'), async (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const mediaId = String(req.params.mediaId ?? '').trim();
+    const db = getDb();
+    const provider = resolveActiveStorageProvider(getDataDir());
+    const deleted = await softDeleteOrderMedia({ db, provider, mediaId });
+    if (!deleted) {
+      res.status(404).json({ error: 'Media order tidak ditemukan.' });
+      return;
+    }
+
+    db.prepare(
+      `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
+       VALUES (?, 'order', ?, 'ORDER_MEDIA_DELETED', ?, ?, ?)`
+    ).run(
+      new Date().toISOString(),
+      deleted.orderId,
+      req.adminActor?.username ?? 'admin',
+      `Menghapus media ${deleted.id} (${deleted.bucket}) dari order ${deleted.orderId}.`,
+      JSON.stringify({ mediaId: deleted.id, storageKey: deleted.storageKey })
+    );
+
+    broadcastSync('order_media_updated', { orderId: deleted.orderId });
+    res.json({ ok: true, deleted });
+  } catch (err) {
+    const statusCode =
+      err instanceof UploadValidationError
+        ? err.statusCode
+        : err instanceof CloudStorageUnconfiguredError
+          ? 503
+          : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal menghapus media order.',
+    });
+  }
+});
+
+adminRouter.post('/media/cleanup-orphans', requirePermission('backups.manage'), async (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const db = getDb();
+    const provider = resolveActiveStorageProvider(getDataDir());
+    const result = await cleanupOrphanedMediaFiles({ db, provider });
+    db.prepare(
+      `INSERT INTO audit_events (event_at, entity_type, entity_id, action, actor, summary, payload_json)
+       VALUES (?, 'system', 'order_media', 'MEDIA_ORPHAN_CLEANUP', ?, ?, ?)`
+    ).run(
+      new Date().toISOString(),
+      req.adminActor?.username ?? 'admin',
+      `Pembersihan media yatim selesai (${result.deletedKeys.length} file dihapus dari ${result.scannedKeys} objek).`,
+      JSON.stringify(result)
+    );
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    const statusCode = err instanceof CloudStorageUnconfiguredError ? 503 : 400;
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'Gagal membersihkan file media yatim.',
+    });
+  }
+});
+
+adminRouter.post('/orders/:id/rotate-tech-token', requirePermission('orders.assign_technician'), (req: Request, res: Response) => {
   try {
     const orderId = String(req.params.id ?? '').trim();
     const newToken = rotateTechTokenForOrder(orderId);
@@ -1032,7 +2234,7 @@ adminRouter.post('/orders/:id/rotate-tech-token', (req: Request, res: Response) 
   }
 });
 
-adminRouter.post('/orders/:id/revoke-tech-token', (req: Request, res: Response) => {
+adminRouter.post('/orders/:id/revoke-tech-token', requirePermission('orders.assign_technician'), (req: Request, res: Response) => {
   try {
     const orderId = String(req.params.id ?? '').trim();
     revokeTechTokensForOrder(orderId);
@@ -1045,7 +2247,7 @@ adminRouter.post('/orders/:id/revoke-tech-token', (req: Request, res: Response) 
   }
 });
 
-adminRouter.delete('/orders/test-orders', (_req: Request, res: Response) => {
+adminRouter.delete('/orders/test-orders', requirePermission('orders.cancel'), (_req: Request, res: Response) => {
   try {
     const deletedCount = deleteTestOrdersTx();
     broadcastSync('test_orders_cleared');
@@ -1062,7 +2264,7 @@ adminRouter.delete('/orders/test-orders', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.delete('/orders/:id', (req: Request, res: Response) => {
+adminRouter.delete('/orders/:id', requirePermission('orders.cancel'), (req: Request, res: Response) => {
   try {
     const orderId = String(req.params.id ?? '');
     deleteOrderTx(orderId);
@@ -1074,13 +2276,14 @@ adminRouter.delete('/orders/:id', (req: Request, res: Response) => {
       adisReport: runAdisAudit(),
     });
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal menghapus order.',
     });
   }
 });
 
-adminRouter.get('/technicians', (_req: Request, res: Response) => {
+adminRouter.get('/technicians', requirePermission('orders.read'), (_req: Request, res: Response) => {
   try {
     res.json({ technicians: getAllTechnicians() });
   } catch (err) {
@@ -1090,7 +2293,7 @@ adminRouter.get('/technicians', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.post('/technicians', (req: Request, res: Response) => {
+adminRouter.post('/technicians', requirePermission('technicians.manage'), (req: Request, res: Response) => {
   try {
     const technician = upsertTechnicianTx(req.body);
     broadcastSync('technician_upsert');
@@ -1108,7 +2311,7 @@ adminRouter.post('/technicians', (req: Request, res: Response) => {
   }
 });
 
-adminRouter.patch('/technicians/:id/toggle', (req: Request, res: Response) => {
+adminRouter.patch('/technicians/:id/toggle', requirePermission('technicians.manage'), (req: Request, res: Response) => {
   try {
     const techId = String(req.params.id ?? '');
     const isActive = Boolean(req.body?.isActive);
@@ -1127,7 +2330,7 @@ adminRouter.patch('/technicians/:id/toggle', (req: Request, res: Response) => {
   }
 });
 
-adminRouter.delete('/technicians/:id', (req: Request, res: Response) => {
+adminRouter.delete('/technicians/:id', requirePermission('technicians.manage'), (req: Request, res: Response) => {
   try {
     const techId = String(req.params.id ?? '');
     deleteTechnicianTx(techId);
@@ -1146,7 +2349,7 @@ adminRouter.delete('/technicians/:id', (req: Request, res: Response) => {
   }
 });
 
-adminRouter.post('/tariffs', (req: Request, res: Response) => {
+adminRouter.post('/tariffs', requirePermission('tariffs.manage'), (req: Request, res: Response) => {
   try {
     const created = createCategoryTariffTx(req.body ?? {});
     broadcastSync('tariff_create');
@@ -1164,7 +2367,7 @@ adminRouter.post('/tariffs', (req: Request, res: Response) => {
   }
 });
 
-adminRouter.put('/tariffs/:id', (req: Request, res: Response) => {
+adminRouter.put('/tariffs/:id', requirePermission('tariffs.manage'), (req: Request, res: Response) => {
   try {
     const payload = {
       ...req.body,
@@ -1185,7 +2388,7 @@ adminRouter.put('/tariffs/:id', (req: Request, res: Response) => {
   }
 });
 
-adminRouter.patch('/tariffs/:id/archive', (req: Request, res: Response) => {
+adminRouter.patch('/tariffs/:id/archive', requirePermission('tariffs.manage'), (req: Request, res: Response) => {
   try {
     const categoryId = String(req.params.id ?? '');
     const isActive = Boolean(req.body?.isActive);
@@ -1206,7 +2409,7 @@ adminRouter.patch('/tariffs/:id/archive', (req: Request, res: Response) => {
   }
 });
 
-adminRouter.post('/tariffs/reset', (_req: Request, res: Response) => {
+adminRouter.post('/tariffs/reset', requirePermission('tariffs.manage'), (_req: Request, res: Response) => {
   try {
     resetTariffsToDefaultTx();
     broadcastSync('tariff_reset');
@@ -1222,7 +2425,7 @@ adminRouter.post('/tariffs/reset', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.get('/integrations/status', (_req: Request, res: Response) => {
+adminRouter.get('/integrations/status', requirePermission('integrations.manage'), (_req: Request, res: Response) => {
   const settings = getSystemSettings();
   res.json({
     webhookSecretConfigured: Boolean(process.env.KSB_WEBHOOK_SECRET?.trim()),
@@ -1236,7 +2439,7 @@ adminRouter.get('/integrations/status', (_req: Request, res: Response) => {
   });
 });
 
-adminRouter.post('/integrations/test-webhook', (req: Request, res: Response) => {
+adminRouter.post('/integrations/test-webhook', requirePermission('integrations.manage'), (req: Request, res: Response) => {
   try {
     const body = req.body ?? {};
     const result = createWebhookOrderTx({
@@ -1254,7 +2457,7 @@ adminRouter.post('/integrations/test-webhook', (req: Request, res: Response) => 
       conditionId: body.conditionId,
       notes: body.notes || 'Order uji coba otomatis dari Konsol Webhook API.',
       isTest: true,
-    });
+    }, { allowTestFlag: true });
     broadcastSync('webhook_test_created', {
       orderId: result.order.id,
       invoiceNumber: result.order.invoiceNumber,
@@ -1277,7 +2480,7 @@ adminRouter.post('/integrations/test-webhook', (req: Request, res: Response) => 
   }
 });
 
-adminRouter.get('/sheets-mirror/status', (_req: Request, res: Response) => {
+adminRouter.get('/sheets-mirror/status', requirePermission('integrations.manage'), (_req: Request, res: Response) => {
   try {
     res.json({ status: getSheetsMirrorStatus() });
   } catch (err) {
@@ -1287,52 +2490,82 @@ adminRouter.get('/sheets-mirror/status', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.post('/sheets-mirror/resync', async (_req: Request, res: Response) => {
+adminRouter.post('/sheets-mirror/resync', requirePermission('integrations.manage'), async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const status = await processSheetsQueueTick(true);
     res.json({ ok: true, status });
   } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Gagal menjalankan sinkronisasi ulang Google Sheets.',
-    });
+    next(err);
   }
 });
 
-adminRouter.get('/backups', (_req: Request, res: Response) => {
+adminRouter.post('/sheets-mirror/retry-failed', requirePermission('integrations.manage'), async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const retriedCount = retryFailedSheetsQueue();
+    const status = await processSheetsQueueTick(false);
+    res.json({ ok: true, retriedCount, status });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/backups', requirePermission('backups.manage'), (_req: Request, res: Response) => {
   try {
     res.json({
       dataDir: getDataDir(),
+      encryptionEnabled: isEncryptedBackupConfigured(),
       backups: listDailyBackups(),
     });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Gagal membaca daftar cadangan.',
+      error: IS_PROD ? 'Gagal membaca daftar cadangan.' : err instanceof Error ? err.message : 'Gagal membaca daftar cadangan.',
     });
   }
 });
 
-adminRouter.get('/backup/export', (_req: Request, res: Response) => {
+adminRouter.get('/backup/export', requirePermission('backups.manage'), (req: Request, res: Response) => {
   try {
+    const wantsEncrypted = req.query.encrypted === '1' || req.query.encrypted === 'true';
     const payload = buildBackupPayload();
-    const todayISO = new Date().toISOString().slice(0, 10);
+    const plainJson = JSON.stringify(payload, null, 2);
+    const todayISO = getJakartaTodayISO();
+
+    if (wantsEncrypted) {
+      if (!isEncryptedBackupConfigured()) {
+        res.status(400).json({
+          error: 'KSB_BACKUP_ENCRYPTION_KEY belum dikonfigurasi untuk ekspor terenkripsi.',
+        });
+        return;
+      }
+      const encryptedBody = encryptBackupText(plainJson);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="kita-siap-bantu-backup-${todayISO}.json.enc"`
+      );
+      res.send(encryptedBody);
+      return;
+    }
+
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="kita-siap-bantu-backup-${todayISO}.json"`
     );
-    res.send(JSON.stringify(payload, null, 2));
+    res.send(plainJson);
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Gagal mengekspor cadangan.',
+      error: IS_PROD ? 'Gagal mengekspor cadangan.' : err instanceof Error ? err.message : 'Gagal mengekspor cadangan.',
     });
   }
 });
 
-adminRouter.post('/backup/run', (_req: Request, res: Response) => {
+adminRouter.post('/backup/run', requirePermission('backups.manage'), (_req: Request, res: Response) => {
   try {
     const backup = runDailyBackupIfNeeded(true);
     res.json({
       ok: true,
+      encryptionEnabled: isEncryptedBackupConfigured(),
       backup,
       backups: listDailyBackups(),
     });
@@ -1343,10 +2576,60 @@ adminRouter.post('/backup/run', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.post('/backup/import', (req: Request, res: Response) => {
+adminRouter.get('/backup/readiness', requirePermission('backups.manage'), (_req: Request, res: Response) => {
   try {
-    const { orders, tariffs, technicians } = req.body ?? {};
-    const result = importBackupTx(orders, tariffs, technicians);
+    res.json({ ok: true, readiness: getBackupReadinessSummary() });
+  } catch (err) {
+    res.status(500).json({
+      error: IS_PROD ? 'Gagal memeriksa kesiapan cadangan.' : err instanceof Error ? err.message : 'Gagal memeriksa kesiapan cadangan.',
+    });
+  }
+});
+
+adminRouter.post('/backup/verify', requirePermission('backups.manage'), (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const rawBody = req.body?.payload !== undefined ? req.body.payload : req.body;
+    const verification = verifyBackupBundle(rawBody);
+    if (!verification.valid) {
+      const severity = verification.secretLeakDetected ? 'CRITICAL' : 'HIGH';
+      try {
+        recordSecurityAlert({
+          category: 'backup_integrity_failure',
+          severity,
+          actorIp: getClientIp(req),
+          actorUsername: req.adminActor?.username ?? null,
+          path: '/api/admin/backup/verify',
+          summary: verification.issues.join(' | ') || 'Verifikasi integritas backup gagal.',
+          evidence: { secretLeakDetected: verification.secretLeakDetected },
+          blocked: true,
+          db: resolveSentinelDb(),
+        });
+      } catch {
+        // non-fatal
+      }
+      res.status(400).json({
+        ok: false,
+        error: verification.issues.join(' | ') || 'Verifikasi integritas backup gagal.',
+        verification,
+      });
+      return;
+    }
+    res.json({ ok: true, verification });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal memverifikasi cadangan.',
+    });
+  }
+});
+
+adminRouter.post('/backup/import', requirePermission('backups.manage'), (req: Request, res: Response) => {
+  try {
+    const rawBody = req.body ?? {};
+    const resolvedPayload = isEncryptedBackupEnvelope(rawBody)
+      ? JSON.parse(decryptBackupText(rawBody))
+      : rawBody;
+    const result = importBackupTx(resolvedPayload);
     broadcastSync('backup_import');
     void processSheetsQueueTick(false);
     res.json({
@@ -1358,13 +2641,37 @@ adminRouter.post('/backup/import', (req: Request, res: Response) => {
       adisReport: runAdisAudit(),
     });
   } catch (err) {
-    res.status(400).json({
+    const statusCode = err instanceof HttpError ? err.statusCode : 400;
+    res.status(statusCode).json({
       error: err instanceof Error ? err.message : 'Gagal mengimpor backup JSON.',
     });
   }
 });
 
-adminRouter.post('/reset-sample', (_req: Request, res: Response) => {
+adminRouter.post('/sheets/import-orders', requirePermission('integrations.manage'), (req: Request, res: Response) => {
+  try {
+    const result = importOrdersFromSheetsMergeTx(req.body?.orders);
+    broadcastSync('sheets_merge_import');
+    res.json({
+      ok: true,
+      ...result,
+      orders: getAllOrders(),
+      tariffs: getAllTariffs(),
+      technicians: getAllTechnicians(),
+      auditEvents: getAuditEvents(50),
+      adisReport: runAdisAudit(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Gagal menggabungkan order dari Google Sheets.',
+    });
+  }
+});
+
+adminRouter.post('/reset-sample', requirePermission('backups.manage'), (_req: Request, res: Response) => {
   try {
     resetSampleDataTx();
     broadcastSync('reset_sample');
@@ -1382,7 +2689,7 @@ adminRouter.post('/reset-sample', (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.get('/adis/report', (_req: Request, res: Response) => {
+adminRouter.get('/adis/report', requirePermission('audit.read'), (_req: Request, res: Response) => {
   try {
     res.json({
       auditEvents: getAuditEvents(50),
@@ -1395,21 +2702,314 @@ adminRouter.get('/adis/report', (_req: Request, res: Response) => {
   }
 });
 
+adminRouter.get('/adis/bi-report', requirePermission('orders.view_financials'), (req: Request, res: Response) => {
+  try {
+    const rawRefDate = String(req.query.referenceDate ?? '').trim();
+    if (rawRefDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawRefDate)) {
+      res.status(400).json({
+        error: 'Parameter referenceDate harus berformat YYYY-MM-DD.',
+      });
+      return;
+    }
+    const report = computeAdisBusinessIntelligence(
+      rawRefDate ? { referenceDateISO: rawRefDate } : undefined
+    );
+    res.json({ ok: true, report });
+  } catch (err) {
+    res.status(500).json({
+      error: IS_PROD ? 'Gagal menyusun laporan BI ADIS.' : err instanceof Error ? err.message : 'Gagal menyusun laporan BI ADIS.',
+    });
+  }
+});
+
+// =============================================================================
+// 4B. KSB SENTINEL ADMIN ENDPOINTS (/api/admin/sentinel/*)
+// =============================================================================
+adminRouter.get('/sentinel/dashboard', requirePermission('audit.read'), (_req: Request, res: Response) => {
+  try {
+    res.json({ ok: true, snapshot: getSentinelDashboardSnapshot() });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal memuat dashboard KSB Sentinel.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/incidents/:id/approve', requirePermission('users.manage_roles'), async (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const incidentId = String(req.params.id ?? '').trim();
+    const adminUsername = req.adminActor?.username ?? 'owner';
+    const result = await approvePendingRemediation({
+      incidentId,
+      adminUsername,
+      db: resolveSentinelDb(),
+    });
+    broadcastSentinelEvent('sentinel_incident', result.incident);
+    res.json({
+      ok: true,
+      incident: result.incident,
+      remediation: result.remediation,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal menyetujui tindakan remediasi.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/incidents/:id/reject', requirePermission('users.manage_roles'), (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const incidentId = String(req.params.id ?? '').trim();
+    const adminUsername = req.adminActor?.username ?? 'owner';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+    const incident = rejectPendingRemediation({
+      incidentId,
+      adminUsername,
+      reason,
+      db: resolveSentinelDb(),
+    });
+    broadcastSentinelEvent('sentinel_incident', incident);
+    res.json({
+      ok: true,
+      incident,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal menolak tindakan remediasi.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/incidents/:id/close', requirePermission('users.manage_roles'), (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const incidentId = String(req.params.id ?? '').trim();
+    const adminUsername = req.adminActor?.username ?? 'owner';
+    const note = typeof req.body?.note === 'string' ? req.body.note : '';
+    const incident = closeIncidentByAdmin({
+      incidentId,
+      adminUsername,
+      note,
+      onBroadcastSse: broadcastSentinelEvent,
+    });
+    res.json({
+      ok: true,
+      incident,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal menutup insiden Sentinel.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/kill-switch', requirePermission('users.manage_roles'), (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const active = Boolean(req.body?.active);
+    const reason = sanitizeTelemetryString(String(req.body?.reason ?? 'Diubah via dashboard admin'), 200);
+    const adminUsername = req.adminActor?.username ?? 'owner';
+    const resultingState = setKillSwitchState(active, adminUsername, reason, resolveSentinelDb());
+    broadcastSentinelEvent('sentinel_kill_switch', { active: resultingState });
+    res.json({
+      ok: true,
+      killSwitchActive: isKillSwitchActive(resolveSentinelDb()),
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal mengubah status kill switch KSB Sentinel.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/recovery-simulation', requirePermission('backups.manage'), (_req: Request, res: Response) => {
+  try {
+    const drill = runIsolatedRecoverySimulation();
+    res.json({
+      ok: true,
+      drill,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal menjalankan simulasi recovery terisolasi.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/alerts/:id/ack', requirePermission('audit.read'), (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const alertId = String(req.params.id ?? '').trim();
+    const adminUsername = req.adminActor?.username ?? 'admin';
+    const acknowledged = acknowledgeSecurityAlert(alertId, adminUsername, resolveSentinelDb());
+    res.json({
+      ok: true,
+      acknowledged,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal menandai peringatan keamanan.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/notifications/:id/read', requirePermission('audit.read'), (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id ?? '').trim();
+    const updated = acknowledgeNotification(id, resolveSentinelDb());
+    res.json({
+      ok: true,
+      updated,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal menandai notifikasi telah dibaca.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/retry-queue/process', requirePermission('users.manage_roles'), async (_req: Request, res: Response) => {
+  try {
+    const result = await processRetryQueueTick(resolveSentinelDb());
+    res.json({
+      ok: true,
+      result,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal memproses antrean retry Sentinel.',
+    });
+  }
+});
+
+adminRouter.post('/sentinel/dlq/:id/requeue', requirePermission('users.manage_roles'), (req: AdminAuthedRequest, res: Response) => {
+  try {
+    const dlqId = String(req.params.id ?? '').trim();
+    const adminUsername = req.adminActor?.username ?? 'owner';
+    const job = requeueDeadLetterJob(dlqId, adminUsername, resolveSentinelDb());
+    if (!job) {
+      res.status(404).json({ error: 'Entri Dead-Letter Queue tidak ditemukan.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      job,
+      snapshot: getSentinelDashboardSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal memproses ulang job DLQ.',
+    });
+  }
+});
+
 adminRouter.use((_req: Request, res: Response) => {
   res.status(404).json({ error: 'Endpoint admin tidak ditemukan.' });
 });
 
 app.use('/api/admin', adminRouter);
 
+// SYS-05: Block direct .html access in production so entry HTML always goes through route-scoped CSP headers
+if (IS_PROD) {
+  app.get(['/admin.html', '/index.html', '/tech.html'], (_req: Request, res: Response) => {
+    res.status(404).send('Halaman tidak ditemukan.');
+  });
+}
+
 // Default-deny for any unknown /api/* namespace
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
 });
 
+// Centralized API error handler (malformed JSON, HttpError, secret leak check, and Sentinel incident capture)
+app.use((err: unknown, req: CorrelatedRequest, res: Response, _next: NextFunction) => {
+  const isSyntaxJson =
+    err instanceof SyntaxError &&
+    typeof (err as { status?: unknown }).status === 'number' &&
+    (err as { status?: number }).status === 400 &&
+    'body' in err;
+
+  if (isSyntaxJson) {
+    logEvent('warn', 'malformed_json_payload', {
+      requestId: req.requestId,
+      method: req.method,
+      path: req.path,
+    });
+    res.status(400).json({
+      error: 'Payload JSON tidak valid.',
+      requestId: req.requestId,
+    });
+    return;
+  }
+
+  if (err instanceof HttpError) {
+    res.status(err.statusCode).json({
+      error: !IS_PROD || err.exposeInProd ? err.message : 'Permintaan gagal diproses.',
+      requestId: req.requestId,
+    });
+    return;
+  }
+
+  const rawMessage = err instanceof Error ? err.message : 'Internal server error';
+  const secretExposure = detectSecretExposure(rawMessage);
+  if (secretExposure.exposed) {
+    try {
+      recordSecurityAlert({
+        category: 'secret_exposure',
+        severity: 'CRITICAL',
+        actorIp: getClientIp(req),
+        path: req.path,
+        summary: `Potensi kebocoran secret pada pesan error dicegah Sentinel (${secretExposure.matchedTypes.join(', ')}).`,
+        evidence: { findings: secretExposure.matchedTypes, requestId: req.requestId },
+        blocked: true,
+        db: resolveSentinelDb(),
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const safeLogMessage = sanitizeTelemetryString(rawMessage, 400);
+  logEvent('error', 'unhandled_express_error', {
+    requestId: req.requestId,
+    method: req.method,
+    path: req.path,
+    message: safeLogMessage,
+  });
+
+  void reportAndHandleIncident({
+    sourceLayer: 'backend_express',
+    affectedModule: req.path || '/api',
+    errorCode: 'EXPRESS_500',
+    errorMessage: safeLogMessage,
+    stackSummary: err instanceof Error ? err.stack : null,
+    requestedSeverity: secretExposure.exposed ? 'CRITICAL' : 'HIGH',
+    requestId: req.requestId,
+    useGemini: false,
+    onBroadcastSse: broadcastSentinelEvent,
+  }).catch(() => undefined);
+
+  res.status(500).json({
+    error: IS_PROD || secretExposure.exposed ? 'Terjadi kesalahan internal server.' : safeLogMessage,
+    requestId: req.requestId,
+  });
+});
+
+  return app;
+}
+
 // =============================================================================
 // 5. ENTRYPOINT ROUTING (Strict Bundle Isolation: Public vs Tech vs Admin)
 // =============================================================================
-async function startServer() {
+export async function startServer() {
+  const IS_PROD = process.env.NODE_ENV === 'production';
+  const app = createApp({ enableSchedulers: true, isProd: IS_PROD });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1440,6 +3040,10 @@ async function startServer() {
     });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    // SYS-05: Block direct .html access so every entry goes through route-scoped CSP headers
+    app.get(['/admin.html', '/index.html', '/tech.html'], (_req: Request, res: Response) => {
+      res.status(404).send('Halaman tidak ditemukan.');
+    });
     app.use(express.static(distDir, { index: false }));
 
     app.get(['/', '/admin', '/admin/*'], (_req: Request, res: Response) => {
@@ -1456,9 +3060,43 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`KITA SIAP BANTU server running on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    logEvent('info', 'server_listening', { host: '0.0.0.0', port: PORT, isProd: IS_PROD });
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logEvent('info', 'server_shutdown_start', { signal });
+    stopDailyBackupScheduler();
+    stopSheetsMirrorWorker();
+
+    server.close(() => {
+      closeDb();
+      logEvent('info', 'server_shutdown_complete', { signal });
+      process.exit(0);
+    });
+    server.closeIdleConnections?.();
+
+    const forceTimer = setTimeout(() => {
+      closeDb();
+      process.exit(1);
+    }, 5000);
+    forceTimer.unref?.();
+  };
+
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+
+  return server;
 }
 
-startServer();
+if (process.env.VITEST !== 'true' && process.env.KSB_DISABLE_AUTOSTART !== '1') {
+  startServer().catch((err) => {
+    logEvent('error', 'server_startup_failed', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    process.exit(1);
+  });
+}

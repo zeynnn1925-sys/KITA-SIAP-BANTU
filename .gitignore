@@ -7,4 +7,10 @@ coverage/
 .env*
 !.env.example
 data/
+3000/
+*.sqlite
+*.sqlite-*
+backups/
+.local-data/
+dist-server/
 

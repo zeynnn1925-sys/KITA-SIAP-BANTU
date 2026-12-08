@@ -91,6 +91,10 @@ export function Sidebar({
       markerClass: 'rounded-full bg-[var(--memphis-pink)]',
       items: [
         {
+          id: 'sentinel',
+          label: 'KSB Sentinel',
+        },
+        {
           id: 'audit',
           label: 'Audit & Data Contract',
         },

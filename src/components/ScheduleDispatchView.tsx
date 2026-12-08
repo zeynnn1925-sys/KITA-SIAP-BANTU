@@ -45,11 +45,11 @@ interface ScheduleDispatchViewProps {
   publicBaseUrl?: string;
   onEditOrder: (order: ServiceOrder) => void;
   onOpenInvoice: (order: ServiceOrder) => void;
-  onUpdateOrderStatus: (orderId: string, status: OrderStatus) => void;
+  onUpdateOrderStatus: (orderId: string, status: OrderStatus) => Promise<void> | void;
   onNewOrderForDate: (dateISO: string, technicianId?: string) => void;
   onUpsertTechnician: (input: UpsertTechnicianInput) => Promise<Technician>;
-  onToggleTechnicianActive: (techId: string, isActive: boolean) => void;
-  onDeleteTechnician: (techId: string) => void;
+  onToggleTechnicianActive: (techId: string, isActive: boolean) => Promise<void> | void;
+  onDeleteTechnician: (techId: string) => Promise<void> | void;
   onRotateTechToken?: (
     orderId: string
   ) => Promise<{ ok: boolean; techPortalToken?: string; error?: string }>;
@@ -213,15 +213,22 @@ export function ScheduleDispatchView({
       setTechFormError('Nama dan nomor WhatsApp teknisi wajib diisi.');
       return;
     }
-    await onUpsertTechnician({
-      id: editingTech?.id,
-      name: techName.trim(),
-      phone: techPhone.trim(),
-      specialtyCategoryIds: techSpecialties,
-      isActive: editingTech ? editingTech.isActive : true,
-      notes: techNotes.trim(),
-    });
-    startNewTechForm();
+    setTechFormError('');
+    try {
+      await onUpsertTechnician({
+        id: editingTech?.id,
+        name: techName.trim(),
+        phone: techPhone.trim(),
+        specialtyCategoryIds: techSpecialties,
+        isActive: editingTech ? editingTech.isActive : true,
+        notes: techNotes.trim(),
+      });
+      startNewTechForm();
+    } catch (err) {
+      setTechFormError(
+        err instanceof Error ? err.message : 'Gagal menyimpan data teknisi.'
+      );
+    }
   };
 
   const nextProgressionStatus = (

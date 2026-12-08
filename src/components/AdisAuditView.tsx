@@ -1,5 +1,6 @@
-import { CheckCircle2, Database, RefreshCw, ShieldAlert } from 'lucide-react';
-import { AdisAuditReport, AuditEventRecord } from '../types';
+import { useEffect, useState } from 'react';
+import { BarChart3, CheckCircle2, Database, RefreshCw, ShieldAlert } from 'lucide-react';
+import { AdisAuditReport, AdisBiReport, AuditEventRecord } from '../types';
 import { formatRupiah } from '../utils/format';
 
 interface AdisAuditViewProps {
@@ -15,6 +16,40 @@ export function AdisAuditView({
   storageMode,
   onRefresh,
 }: AdisAuditViewProps) {
+  const [biReport, setBiReport] = useState<AdisBiReport | null>(null);
+  const [biDeniedNotice, setBiDeniedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (storageMode !== 'sqlite') {
+      setBiReport(null);
+      setBiDeniedNotice(null);
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/admin/adis/bi-report', { credentials: 'same-origin' })
+      .then(async (res) => {
+        if (res.status === 403 || res.status === 401) {
+          if (!cancelled) {
+            setBiReport(null);
+            setBiDeniedNotice('Ringkasan laba bersih & kas rinci hanya tersedia untuk role Owner dan Finance.');
+          }
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as { ok?: boolean; report?: AdisBiReport };
+        if (!cancelled && data.ok && data.report) {
+          setBiReport(data.report);
+          setBiDeniedNotice(null);
+        }
+      })
+      .catch(() => {
+        // Ignore transient offline preview error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [storageMode, adisReport?.generatedAtUtc]);
+
   if (!adisReport) {
     return (
       <div
@@ -164,6 +199,163 @@ export function AdisAuditView({
           </div>
         </div>
       </section>
+
+      {/* ADIS Business Intelligence & Financial Reconciliation */}
+      {biDeniedNotice ? (
+        <section
+          className="rounded-[20px] border-[3px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-4 text-xs font-semibold text-[var(--memphis-plum)]/85"
+          style={{ boxShadow: 'var(--memphis-shadow-md)' }}
+        >
+          {biDeniedNotice}
+        </section>
+      ) : null}
+
+      {biReport ? (
+        <section
+          className="overflow-hidden rounded-[20px] border-[3px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)]"
+          style={{ boxShadow: 'var(--memphis-shadow-md)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b-[3px] border-[var(--memphis-plum)] bg-[var(--memphis-mint)] px-5 py-3.5">
+            <div className="flex items-center gap-2.5">
+              <BarChart3 className="h-5 w-5 text-[var(--memphis-plum)]" />
+              <div>
+                <h3
+                  className="text-[18px] font-bold text-[var(--memphis-plum)]"
+                  style={{ fontFamily: 'var(--memphis-font-display)' }}
+                >
+                  ADIS Business Intelligence &amp; Rekonsiliasi Keuangan
+                </h3>
+                <p className="text-xs font-medium text-[var(--memphis-plum)]/80">
+                  Acuan Tanggal Jakarta: {biReport.referenceDateISO} · Non-Test Orders Only ({biReport.financialSummary.ordersCount} order)
+                </p>
+              </div>
+            </div>
+            <span
+              className={`rounded-md border-2 border-[var(--memphis-plum)] px-2.5 py-1 text-xs font-bold ${
+                biReport.reconciliation.reconciled
+                  ? 'bg-[var(--memphis-yellow)] text-[var(--memphis-plum)]'
+                  : 'bg-[var(--memphis-plum)] text-[var(--memphis-yellow)]'
+              }`}
+              style={{ fontFamily: 'var(--memphis-font-display)' }}
+            >
+              {biReport.reconciliation.reconciled
+                ? 'REKONSILIASI SAH · SELISIH RP 0'
+                : `TERDETEKSI ${biReport.reconciliation.orderLedgerMismatches} SELISIH`}
+            </span>
+          </div>
+
+          <div className="space-y-5 p-5">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-3">
+                <div className="text-[11px] font-semibold text-[var(--memphis-plum)]/75">Pipeline Aktif</div>
+                <div className="mt-0.5 text-sm font-bold text-[var(--memphis-plum)] tabular-nums" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  {formatRupiah(biReport.financialSummary.pipelineRevenueIdr)}
+                </div>
+              </div>
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-yellow)]/45 p-3">
+                <div className="text-[11px] font-semibold text-[var(--memphis-plum)]/80">Pendapatan Selesai</div>
+                <div className="mt-0.5 text-sm font-bold text-[var(--memphis-plum)] tabular-nums" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  {formatRupiah(biReport.financialSummary.completedRevenueIdr)}
+                </div>
+              </div>
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-mint)]/35 p-3">
+                <div className="text-[11px] font-semibold text-[var(--memphis-plum)]/80">Kas Bruto Masuk</div>
+                <div className="mt-0.5 text-sm font-bold text-[var(--memphis-plum)] tabular-nums" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  {formatRupiah(biReport.financialSummary.cashReceivedGrossIdr)}
+                </div>
+              </div>
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-3">
+                <div className="text-[11px] font-semibold text-[var(--memphis-plum)]/75">Refund / Koreksi</div>
+                <div className="mt-0.5 text-sm font-bold text-[var(--memphis-plum)] tabular-nums" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  {formatRupiah(biReport.financialSummary.refundsIdr)}
+                </div>
+              </div>
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-mint)] p-3">
+                <div className="text-[11px] font-bold text-[var(--memphis-plum)]">Kas Bersih</div>
+                <div className="mt-0.5 text-sm font-bold text-[var(--memphis-plum)] tabular-nums" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  {formatRupiah(biReport.financialSummary.netCashCollectedIdr)}
+                </div>
+              </div>
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-3">
+                <div className="text-[11px] font-semibold text-[var(--memphis-plum)]/75">Total Biaya</div>
+                <div className="mt-0.5 text-sm font-bold text-[var(--memphis-plum)] tabular-nums" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  {formatRupiah(biReport.financialSummary.totalExpensesIdr)}
+                </div>
+              </div>
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-yellow)] p-3">
+                <div className="text-[11px] font-bold text-[var(--memphis-plum)]">Laba Bersih (Selesai)</div>
+                <div className="mt-0.5 text-sm font-bold text-[var(--memphis-plum)] tabular-nums" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  {formatRupiah(biReport.financialSummary.netProfitCompletedIdr)}
+                </div>
+              </div>
+            </div>
+
+            {/* Period Breakdown */}
+            <div className="overflow-x-auto rounded-xl border-2 border-[var(--memphis-plum)]">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b-2 border-[var(--memphis-plum)] bg-[var(--memphis-yellow)]/40 text-[var(--memphis-plum)]" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                    <th className="px-4 py-2 font-bold">Periode</th>
+                    <th className="px-3 py-2 font-bold text-right">Order (Selesai)</th>
+                    <th className="px-3 py-2 font-bold text-right">Pipeline</th>
+                    <th className="px-3 py-2 font-bold text-right">Kas Bersih</th>
+                    <th className="px-3 py-2 font-bold text-right">Biaya</th>
+                    <th className="px-4 py-2 font-bold text-right">Laba Bersih</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--memphis-plum)]/20">
+                  {biReport.periods.map((p) => (
+                    <tr key={p.period}>
+                      <td className="px-4 py-2 font-bold text-[var(--memphis-plum)]">{p.label}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{p.ordersCount} ({p.completedOrdersCount})</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatRupiah(p.pipelineRevenueIdr)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatRupiah(p.netCashCollectedIdr)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatRupiah(p.totalExpensesIdr)}</td>
+                      <td className="px-4 py-2 text-right font-bold tabular-nums">{formatRupiah(p.netProfitCompletedIdr)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Customer Retention + Operational Health + Reconciliation Checks */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-4 text-xs">
+                <div className="font-bold text-[var(--memphis-plum)]" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  Retensi Pelanggan &amp; Kesehatan Operasional
+                </div>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <div>Total Pelanggan: <strong>{biReport.customerAnalytics.totalCustomers}</strong></div>
+                  <div>Pelanggan Repeat: <strong>{biReport.customerAnalytics.repeatCustomers} ({biReport.customerAnalytics.repeatRatePct}%)</strong></div>
+                  <div>Rasio Selesai: <strong>{biReport.bookingConversion.completionRatePct}%</strong></div>
+                  <div>Rasio Batal: <strong>{biReport.bookingConversion.cancellationRatePct}%</strong></div>
+                  <div>Order Belum Ditugaskan: <strong>{biReport.operationalPerformance.pendingUnassignedCount}</strong></div>
+                  <div>Jadwal Lewat Hari: <strong>{biReport.operationalPerformance.overdueScheduledCount}</strong></div>
+                </div>
+              </div>
+              <div className="rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] p-4 text-xs">
+                <div className="font-bold text-[var(--memphis-plum)]" style={{ fontFamily: 'var(--memphis-font-display)' }}>
+                  Bukti Rekonsiliasi Ledger &amp; Akuntansi
+                </div>
+                <ul className="mt-2 space-y-1.5">
+                  {biReport.reconciliation.checks.map((chk) => (
+                    <li key={chk.name} className="flex items-start justify-between gap-2">
+                      <span className="font-medium text-[var(--memphis-plum)]/90">{chk.name}: {chk.detail}</span>
+                      <span
+                        className={`shrink-0 rounded border border-[var(--memphis-plum)] px-1.5 py-0.5 text-[10px] font-bold ${
+                          chk.passed ? 'bg-[var(--memphis-mint)] text-[var(--memphis-plum)]' : 'bg-[var(--memphis-plum)] text-[var(--memphis-yellow)]'
+                        }`}
+                      >
+                        {chk.passed ? 'PASS' : 'FAIL'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       {/* ADIS Quality Gates Table */}
       <section

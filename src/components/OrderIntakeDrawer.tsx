@@ -56,8 +56,8 @@ interface OrderIntakeDrawerProps {
   orders: ServiceOrder[];
   publicBaseUrl?: string;
   onClose: () => void;
-  onSave: (input: UpsertOrderInput) => void;
-  onDelete?: (orderId: string) => void;
+  onSave: (input: UpsertOrderInput) => Promise<void> | void;
+  onDelete?: (orderId: string) => Promise<void> | void;
 }
 
 const LEAD_SOURCES: LeadSource[] = [...CANONICAL_LEAD_SOURCES];
@@ -126,10 +126,12 @@ export function OrderIntakeDrawer({
   const [dismissedRepeatPrompt, setDismissedRepeatPrompt] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setErrorMsg('');
+    setSaving(false);
     setConfirmDelete(false);
     setSaveToMasterTariff(false);
     setDismissedRepeatPrompt(false);
@@ -366,8 +368,9 @@ export function OrderIntakeDrawer({
     );
   }, [currentCategory, specId, conditionId, basePrice, conditionCost]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     if (!currentCategory) {
       setErrorMsg(
         'Tambahkan minimal 1 kategori layanan di Master Jasa terlebih dahulu.'
@@ -387,37 +390,47 @@ export function OrderIntakeDrawer({
       return;
     }
 
-    onSave({
-      id: editingOrder?.id,
-      date,
-      time,
-      customerName,
-      customerPhone,
-      address,
-      area,
-      leadSource,
-      campaignTag: campaignTag.trim() || undefined,
-      externalRef: editingOrder?.externalRef,
-      status,
-      categoryId,
-      specId,
-      specLabel: specLabel.trim() || 'Standar',
-      conditionId,
-      conditionLabel: conditionLabel.trim() || 'Normal',
-      customServiceName: currentCategory.isCustom ? customServiceName : undefined,
-      technicianId: technicianId || null,
-      basePrice,
-      conditionCost,
-      discount,
-      operationalCost,
-      technicianFee,
-      paymentStatus,
-      paymentMethod,
-      paidAmount: effectivePaidAmount,
-      notes,
-      saveToMasterTariff,
-    });
-    onClose();
+    setErrorMsg('');
+    setSaving(true);
+    try {
+      await onSave({
+        id: editingOrder?.id,
+        date,
+        time,
+        customerName,
+        customerPhone,
+        address,
+        area,
+        leadSource,
+        campaignTag: campaignTag.trim() || undefined,
+        externalRef: editingOrder?.externalRef,
+        status,
+        categoryId,
+        specId,
+        specLabel: specLabel.trim() || 'Standar',
+        conditionId,
+        conditionLabel: conditionLabel.trim() || 'Normal',
+        customServiceName: currentCategory.isCustom ? customServiceName : undefined,
+        technicianId: technicianId || null,
+        basePrice,
+        conditionCost,
+        discount,
+        operationalCost,
+        technicianFee,
+        paymentStatus,
+        paymentMethod,
+        paidAmount: effectivePaidAmount,
+        notes,
+        saveToMasterTariff,
+      });
+      onClose();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Gagal menyimpan order ke server.'
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   const formId = 'ksb-order-intake-form';
@@ -456,17 +469,23 @@ export function OrderIntakeDrawer({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={saving}
               onClick={onClose}
-              className="memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-4 text-xs font-bold text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-plum)]"
+              className="memphis-interactive memphis-focus min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-4 text-xs font-bold text-[var(--memphis-plum)] shadow-[3px_3px_0_0_var(--memphis-plum)] disabled:opacity-50"
             >
               Batal
             </button>
             <button
               type="submit"
               form={formId}
-              className="memphis-interactive memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-plum)] px-5 text-xs font-bold text-[var(--memphis-yellow)] shadow-[4px_4px_0_0_var(--memphis-pink)]"
+              disabled={saving}
+              className="memphis-interactive memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-plum)] bg-[var(--memphis-plum)] px-5 text-xs font-bold text-[var(--memphis-yellow)] shadow-[4px_4px_0_0_var(--memphis-pink)] disabled:opacity-50"
             >
-              {editingOrder ? 'Simpan Perubahan' : 'Simpan Order'}
+              {saving
+                ? 'Menyimpan...'
+                : editingOrder
+                  ? 'Simpan Perubahan'
+                  : 'Simpan Order'}
             </button>
           </div>
         </div>
@@ -1283,11 +1302,24 @@ export function OrderIntakeDrawer({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      onDelete(editingOrder.id);
-                      onClose();
+                    disabled={saving}
+                    onClick={async () => {
+                      if (saving) return;
+                      setSaving(true);
+                      try {
+                        await onDelete(editingOrder.id);
+                        onClose();
+                      } catch (err) {
+                        setErrorMsg(
+                          err instanceof Error
+                            ? err.message
+                            : 'Gagal menghapus order.'
+                        );
+                      } finally {
+                        setSaving(false);
+                      }
                     }}
-                    className="memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-yellow)] bg-[var(--memphis-yellow)] px-3.5 text-xs font-bold text-[var(--memphis-plum)]"
+                    className="memphis-focus-on-dark min-h-[44px] rounded-xl border-2 border-[var(--memphis-yellow)] bg-[var(--memphis-yellow)] px-3.5 text-xs font-bold text-[var(--memphis-plum)] disabled:opacity-50"
                   >
                     Hapus
                   </button>

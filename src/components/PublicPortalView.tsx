@@ -44,6 +44,13 @@ import {
 } from './MemphisShowcase';
 import { OrderStatusBadge, PaymentStatusBadge } from './StatusBadge';
 
+function addDaysToLocalISO(baseISO: string, days: number): string {
+  const [y, m, d] = baseISO.split('-').map(Number);
+  if (!y || !m || !d) return baseISO;
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
 interface PublicPortalViewProps {
   initialMode: PublicPortalMode;
   isEmbed?: boolean;
@@ -106,6 +113,9 @@ export function PublicPortalView({
 
   const [slots, setSlots] = useState<SlotAvailabilityItem[]>([]);
   const [activeTechsCount, setActiveTechsCount] = useState<number>(0);
+  const [isClosedDay, setIsClosedDay] = useState<boolean>(false);
+  const [closedReason, setClosedReason] = useState<string | null>(null);
+  const [bookingMaxDaysAhead, setBookingMaxDaysAhead] = useState<number>(90);
   const [slotsLoading, setSlotsLoading] = useState(false);
 
   const [trackCode, setTrackCode] = useState(initialQuery.code);
@@ -126,13 +136,22 @@ export function PublicPortalView({
     if (mode !== 'booking' || !date) return;
     let active = true;
     setSlotsLoading(true);
-    fetch(`/api/public/availability?date=${encodeURIComponent(date)}`)
+    const params = new URLSearchParams({ date });
+    if (selectedCategoryId) {
+      params.set('categoryId', selectedCategoryId);
+    }
+    fetch(`/api/public/availability?${params.toString()}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
         if (Array.isArray(data.slots)) setSlots(data.slots);
         if (typeof data.activeTechniciansCount === 'number') {
           setActiveTechsCount(data.activeTechniciansCount);
+        }
+        setIsClosedDay(Boolean(data.isClosedDay));
+        setClosedReason(typeof data.closedReason === 'string' ? data.closedReason : null);
+        if (typeof data.bookingMaxDaysAhead === 'number' && data.bookingMaxDaysAhead > 0) {
+          setBookingMaxDaysAhead(data.bookingMaxDaysAhead);
         }
       })
       .catch(() => {
@@ -144,7 +163,7 @@ export function PublicPortalView({
     return () => {
       active = false;
     };
-  }, [mode, date]);
+  }, [mode, date, selectedCategoryId]);
 
   useEffect(() => {
     let mounted = true;
@@ -1208,6 +1227,7 @@ export function PublicPortalView({
                         type="date"
                         required
                         min={toLocalDateISO()}
+                        max={addDaysToLocalISO(toLocalDateISO(), bookingMaxDaysAhead)}
                         value={date}
                         onChange={(e) => setDate(e.target.value)}
                         className="memphis-focus min-h-[44px] w-full rounded-xl border-[2.5px] border-[var(--memphis-plum)] bg-[var(--memphis-cream)] px-3.5 tabular-nums text-[var(--memphis-plum)]"
@@ -1245,11 +1265,19 @@ export function PublicPortalView({
                         <span className="text-[11px] font-semibold text-[var(--memphis-plum)]/80">
                           {slotsLoading
                             ? 'Mengecek jadwal...'
-                            : activeTechsCount > 0
-                              ? `${activeTechsCount} mitra teknisi aktif`
-                              : 'Pilih jam kedatangan'}
+                            : isClosedDay
+                              ? 'Tanggal tidak tersedia'
+                              : activeTechsCount > 0
+                                ? `${activeTechsCount} mitra teknisi aktif sesuai layanan`
+                                : 'Belum ada teknisi tersedia untuk layanan ini'}
                         </span>
                       </div>
+
+                      {isClosedDay && (
+                        <div className="mt-2.5 rounded-xl border-2 border-[var(--memphis-pink)] bg-[var(--memphis-plum)] px-3 py-2 text-xs font-bold text-[var(--memphis-yellow)]">
+                          {closedReason || 'Tanggal yang dipilih merupakan hari tutup operasional atau melebihi batas booking.'}
+                        </div>
+                      )}
 
                       {slots.length > 0 && (
                         <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">

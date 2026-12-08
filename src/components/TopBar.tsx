@@ -42,6 +42,10 @@ const TAB_TITLES: Record<ActiveTab, { title: string; subtitle: string }> = {
     title: 'Audit Database & Data Contract (ADIS)',
     subtitle: 'Validasi skema SQLite OLTP, rekonsiliasi aritmetika, katalog rumus, dan log audit',
   },
+  sentinel: {
+    title: 'KSB Sentinel · Security & Self-Healing',
+    subtitle: 'Deteksi insiden, peringatan keamanan, persetujuan remediasi, & simulasi pemulihan',
+  },
   settings: {
     title: 'Pengaturan & Cadangan Database',
     subtitle: 'PUBLIC_BASE_URL, domain embed, ekspor CSV/JSON, & keamanan admin',
