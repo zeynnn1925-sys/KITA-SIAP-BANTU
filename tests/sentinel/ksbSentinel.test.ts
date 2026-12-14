@@ -69,6 +69,8 @@ describe('KSB SENTINEL: Complete 19-Scenario Security, AI Diagnosis, Remediation
     envHandle = setupIsolatedTestEnv();
     process.env.KSB_SESSION_SECRET = 'sentinel-test-session-secret-0123456789';
     process.env.KSB_ADMIN_PASSCODE = 'SentinelOwnerPass#2026';
+    process.env.BETTER_AUTH_SECRET = 'sentinel-test-ba-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
     bootstrapPhase4Schema(getDb());
     ensureSentinelSchema(getDb());
     setSentinelRemediationHooks({});

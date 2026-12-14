@@ -6,6 +6,10 @@ import {
   isKillSwitchActive,
 } from './policyEngine.ts';
 import {
+  detectSecretsInString,
+  redactSecretsInString,
+} from '../security/redaction.ts';
+import {
   inspectAndNeutralizePromptInjection,
   sanitizeEvidenceObject,
   sanitizeTelemetryString,
@@ -403,7 +407,7 @@ export async function diagnoseIncidentWithSentinel(
     });
 
     const allowlistNames = Object.keys(ALLOWLISTED_REMEDIATIONS).join(', ');
-    const promptPayload = JSON.stringify({
+    let promptPayload = JSON.stringify({
       sourceLayer: input.sourceLayer,
       affectedModule: sanitizeTelemetryString(input.affectedModule, 120),
       errorCode: input.errorCode ? sanitizeTelemetryString(input.errorCode, 80) : null,
@@ -411,6 +415,9 @@ export async function diagnoseIncidentWithSentinel(
       untrustedStackExcerpt: injectionStack.sanitizedText.slice(0, 700),
       sanitizedEvidence: safeEvidence,
     });
+    if (detectSecretsInString(promptPayload).exposed) {
+      promptPayload = redactSecretsInString(promptPayload);
+    }
 
     const response = await ai.models.generateContent({
       model: GEMINI_DIAGNOSIS_MODEL,

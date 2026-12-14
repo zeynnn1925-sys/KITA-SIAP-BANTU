@@ -9,6 +9,7 @@ import {
 import { getDb } from '../../server/db/database.ts';
 import { createPublicOrderTx, upsertTechnicianTx } from '../../server/db/repository.ts';
 import { assertProductionSecurityConfig } from '../../server/security/startupConfig.ts';
+import { addDaysToDateISO, getJakartaTodayISO } from '../../server/utils/time.ts';
 import { setupIsolatedTestEnv, type IsolatedTestEnv } from '../helpers/testEnv.ts';
 
 describe('SEC-02 & SEC-03 Unit: Production startup checks, scrypt env auth, and key storage', () => {
@@ -97,7 +98,7 @@ describe('SEC-02 & SEC-03 Unit: Production startup checks, scrypt env auth, and 
       customerName: 'Budi Pelanggan',
       customerPhone: '081234567890',
       categoryId: 'cuci_toren',
-      date: '2026-12-10',
+      date: addDaysToDateISO(getJakartaTodayISO(), 2),
       time: '09:00',
     });
 

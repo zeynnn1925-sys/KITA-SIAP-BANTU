@@ -165,13 +165,19 @@ export function recordSecurityAlert(params: {
     db,
   });
 
-  logEvent(alert.severity === 'LOW' ? 'info' : 'warn', 'sentinel_security_alert', {
-    alertId: alert.id,
-    category: alert.category,
-    severity: alert.severity,
-    path: alert.path,
-    blocked: alert.blocked,
-  });
+  logEvent(
+    alert.severity === 'LOW' ? 'info' : 'warn',
+    'sentinel_security_alert',
+    {
+      alertId: alert.id,
+      category: alert.category,
+      severity: alert.severity,
+      path: alert.path,
+      blocked: alert.blocked,
+      summary: finalSummary,
+    },
+    { channel: 'security' }
+  );
 
   return alert;
 }

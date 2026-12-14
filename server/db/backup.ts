@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { logEvent } from '../security/logger.ts';
 import { getJakartaTodayISO } from '../utils/time.ts';
 import { getDataDir, getDb } from './database.ts';
 import { getAllOrders, getAllTariffs, getAllTechnicians } from './repository.ts';
@@ -372,7 +373,12 @@ export function startDailyBackupScheduler() {
   try {
     runDailyBackupIfNeeded(false);
   } catch (err) {
-    console.error('Gagal menjalankan auto-backup awal:', err);
+    logEvent(
+      'error',
+      'daily_backup_failed',
+      { stage: 'initial', error: err },
+      { channel: 'critical' }
+    );
   }
 
   if (backupTimer) return;
@@ -381,7 +387,12 @@ export function startDailyBackupScheduler() {
       try {
         runDailyBackupIfNeeded(false);
       } catch (err) {
-        console.error('Gagal menjalankan auto-backup berkala:', err);
+        logEvent(
+          'error',
+          'daily_backup_failed',
+          { stage: 'periodic', error: err },
+          { channel: 'critical' }
+        );
       }
     },
     6 * 60 * 60 * 1000
@@ -577,6 +588,14 @@ export function verifyBackupBundle(
     'operator_users',
     'adminSessions',
     'admin_sessions',
+    'ba_user',
+    'ba_session',
+    'ba_account',
+    'ba_verification',
+    'ba_two_factor',
+    'ba_passkey',
+    'ba_rate_limit',
+    'ba_session_assurance',
   ];
   for (const key of forbiddenTopKeys) {
     if (key in parsed) {

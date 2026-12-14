@@ -13,6 +13,8 @@ describe('Phase 2B Security Hardening Integration (SEC-04, SEC-06, SEC-08, SEC-1
     envHandle = setupIsolatedTestEnv();
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'AdminPasscode#2026';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
   });
 
   afterEach(() => {

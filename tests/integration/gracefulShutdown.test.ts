@@ -76,6 +76,8 @@ describe('Phase 2B Finalization: Separate-Process Graceful Shutdown (GAP-07)', (
       KSB_TRUST_PROXY: 'false',
       KSB_SESSION_SECRET: 'prod-shutdown-session-secret-0123456789abcdef',
       KSB_ADMIN_PASSCODE: 'ShutdownAdmin#2026',
+      BETTER_AUTH_SECRET: 'prod-shutdown-ba-secret-0123456789abcdef',
+      BETTER_AUTH_URL: 'https://admin.kitasiapbantu.id',
     };
     delete childEnv.VITEST;
     delete childEnv.KSB_DISABLE_AUTOSTART;

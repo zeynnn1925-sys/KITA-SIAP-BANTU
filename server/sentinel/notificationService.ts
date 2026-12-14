@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { getDb } from '../db/database.ts';
-import { sanitizeTelemetryString } from './sanitizer.ts';
+import { redactSecretsInString } from '../security/redaction.ts';
+import { sanitizeEvidenceObject, sanitizeTelemetryString } from './sanitizer.ts';
 import {
   appendSentinelAuditTrail,
   generateSentinelId,
@@ -82,7 +83,7 @@ async function sendExternalWebhookNotification(
         detail: 'Konfigurasi token bot / chat ID Telegram belum tersedia.',
       };
     }
-    const text = [
+    const rawText = [
       `[KSB SENTINEL] ${notif.severity} - ${notif.title}`,
       `Modul: ${notif.affectedModule}`,
       `Dampak: ${notif.operationalImpact}`,
@@ -90,6 +91,7 @@ async function sendExternalWebhookNotification(
       `Status: ${notif.resolutionStatus}`,
       `Link: ${notif.incidentLink}`,
     ].join('\n');
+    const text = redactSecretsInString(rawText, { maxLength: 2000 });
 
     try {
       const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
@@ -105,7 +107,10 @@ async function sendExternalWebhookNotification(
     } catch (err) {
       return {
         status: 'FAILED',
-        detail: err instanceof Error ? err.message : 'Telegram request gagal.',
+        detail: sanitizeTelemetryString(
+          err instanceof Error ? err.message : 'Telegram request gagal.',
+          300
+        ),
       };
     }
   }
@@ -116,10 +121,11 @@ async function sendExternalWebhookNotification(
       return { status: 'FAILED', detail: 'KSB_SENTINEL_WEBHOOK_URL belum dikonfigurasi.' };
     }
     try {
+      const sanitizedPayload = sanitizeEvidenceObject(notif);
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(notif),
+        body: JSON.stringify(sanitizedPayload),
         signal: AbortSignal.timeout(3000),
       });
       if (!res.ok) {
@@ -129,7 +135,10 @@ async function sendExternalWebhookNotification(
     } catch (err) {
       return {
         status: 'FAILED',
-        detail: err instanceof Error ? err.message : 'Webhook gagal dikirim.',
+        detail: sanitizeTelemetryString(
+          err instanceof Error ? err.message : 'Webhook gagal dikirim.',
+          300
+        ),
       };
     }
   }
@@ -142,10 +151,11 @@ async function sendExternalWebhookNotification(
     };
   }
   try {
+    const sanitizedPayload = sanitizeEvidenceObject(notif);
     const res = await fetch(emailWebhook, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(notif),
+      body: JSON.stringify(sanitizedPayload),
       signal: AbortSignal.timeout(3000),
     });
     return res.ok
@@ -154,7 +164,10 @@ async function sendExternalWebhookNotification(
   } catch (err) {
     return {
       status: 'FAILED',
-      detail: err instanceof Error ? err.message : 'Email relay gagal.',
+      detail: sanitizeTelemetryString(
+        err instanceof Error ? err.message : 'Email relay gagal.',
+        300
+      ),
     };
   }
 }
@@ -192,7 +205,7 @@ export async function dispatchIncidentNotification(params: {
       deliveryStatus: channel === 'in_app' ? 'DELIVERED' : 'QUEUED',
       title,
       severity: params.incident.severity,
-      affectedModule: params.incident.affectedModule,
+      affectedModule: sanitizeTelemetryString(params.incident.affectedModule, 120),
       operationalImpact,
       aiActionSummary,
       resolutionStatus,
@@ -207,7 +220,7 @@ export async function dispatchIncidentNotification(params: {
         actor: params.actor ?? 'sentinel_notifier',
         eventType: `NOTIFICATION_${channel.toUpperCase()}_${outcome.status}`,
         targetId: params.incident.id,
-        summary: outcome.detail,
+        summary: sanitizeTelemetryString(outcome.detail, 400),
         payload: { notificationId: baseRecord.id },
         db,
       });

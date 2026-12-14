@@ -1,0 +1,106 @@
+name: Docker Build & Smoke Validation
+
+on:
+  push:
+    branches: [main, 'phase-*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  docker-validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build --no-cache -t ksb-crm:ci-validate .
+
+      - name: Verify non-root user and zero secret artifacts in image
+        run: |
+          IMAGE_USER="$(docker inspect --format '{{.Config.User}}' ksb-crm:ci-validate)"
+          echo "Image user: ${IMAGE_USER}"
+          test "${IMAGE_USER}" = "node"
+
+          LEAKED_FILES="$(docker run --rm --entrypoint sh ksb-crm:ci-validate -c 'find /app -maxdepth 4 \( -name ".env" -o -name "*.sqlite*" -o -path "/app/data*" -o -path "/app/3000*" \) 2>/dev/null || true')"
+          if [ -n "${LEAKED_FILES}" ]; then
+            echo "Unexpected runtime/secret files in image:"
+            echo "${LEAKED_FILES}"
+            exit 1
+          fi
+
+      - name: Verify production fail-fast startup when secrets are missing
+        run: |
+          set +e
+          docker run --rm -e NODE_ENV=production ksb-crm:ci-validate >/tmp/failfast.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          echo "Missing-secret exit code: ${EXIT_CODE}"
+          test "${EXIT_CODE}" -ne 0
+
+      - name: Run container runtime smoke test
+        run: |
+          TMP_DATA_DIR="$(mktemp -d)"
+          chown 1000:1000 "${TMP_DATA_DIR}"
+
+          CI_SESSION_SECRET="ci-ephemeral-$(openssl rand -hex 24)"
+          CI_ADMIN_PASSCODE="ci-pass-$(openssl rand -hex 12)"
+          CI_BACKUP_KEY="ci-bak-$(openssl rand -hex 24)"
+          CI_BA_SECRET="ci-ba-$(openssl rand -hex 24)"
+
+          cleanup() {
+            docker rm -f ksb-ci-smoke >/dev/null 2>&1 || true
+            rm -rf "${TMP_DATA_DIR}"
+          }
+          trap cleanup EXIT
+
+          docker run -d --name ksb-ci-smoke \
+            -p 127.0.0.1:18080:8080 \
+            -v "${TMP_DATA_DIR}:/mnt/ksb-data" \
+            -e NODE_ENV=production \
+            -e PORT=8080 \
+            -e KSB_DATA_DIR=/mnt/ksb-data \
+            -e KSB_SESSION_SECRET="${CI_SESSION_SECRET}" \
+            -e KSB_ADMIN_PASSCODE="${CI_ADMIN_PASSCODE}" \
+            -e KSB_BACKUP_ENCRYPTION_KEY="${CI_BACKUP_KEY}" \
+            -e BETTER_AUTH_SECRET="${CI_BA_SECRET}" \
+            -e BETTER_AUTH_URL="https://admin.ci.example.invalid" \
+            ksb-crm:ci-validate
+
+          READY=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${READY}" -ne 1 ]; then
+            docker logs ksb-ci-smoke || true
+            exit 1
+          fi
+
+          HEALTH_CODE="$(curl -s -o /tmp/health.json -w '%{http_code}' http://127.0.0.1:18080/api/health)"
+          READY_CODE="$(curl -s -o /tmp/ready.json -w '%{http_code}' http://127.0.0.1:18080/api/ready)"
+          AUTH_OK_CODE="$(curl -s -D /tmp/auth_ok.headers -o /tmp/auth_ok.json -w '%{http_code}' http://127.0.0.1:18080/api/auth/ok)"
+          SIGNUP_CODE="$(curl -s -o /tmp/signup.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"email":"x@y.com","password":"Password123!","name":"X"}' http://127.0.0.1:18080/api/auth/sign-up/email)"
+          ADMIN_HTML_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/admin.html)"
+
+          echo "health=${HEALTH_CODE} ready=${READY_CODE} auth_ok=${AUTH_OK_CODE} signup=${SIGNUP_CODE} admin_html=${ADMIN_HTML_CODE}"
+          cat /tmp/health.json
+          cat /tmp/ready.json
+
+          test "${HEALTH_CODE}" = "200"
+          test "${READY_CODE}" = "200"
+          test "${AUTH_OK_CODE}" = "503"
+          test "${SIGNUP_CODE}" = "403"
+          test "${ADMIN_HTML_CODE}" = "404"
+
+          grep -qi 'x-content-type-options: nosniff' /tmp/auth_ok.headers
+          grep -qi 'cache-control: no-store' /tmp/auth_ok.headers
+          grep -qi 'x-frame-options: DENY' /tmp/auth_ok.headers

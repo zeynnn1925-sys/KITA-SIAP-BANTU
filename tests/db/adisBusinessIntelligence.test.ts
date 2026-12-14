@@ -20,6 +20,8 @@ describe('Phase 4 Batch 7: ADIS Business Intelligence, Period Analytics & Financ
     envHandle = setupIsolatedTestEnv();
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'OwnerBiPass#2026';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
     bootstrapPhase4Schema(getDb());
   });
 

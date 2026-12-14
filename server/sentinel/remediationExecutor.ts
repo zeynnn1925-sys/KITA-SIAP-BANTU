@@ -13,6 +13,7 @@ import {
   processRetryQueueTick,
   runIsolatedRecoverySimulation,
 } from './reliability.ts';
+import { sanitizeEvidenceObject, sanitizeTelemetryString } from './sanitizer.ts';
 import {
   appendSentinelAuditTrail,
   generateSentinelId,
@@ -406,15 +407,20 @@ export async function runRemediationPipeline(params: {
       throw new Error('Simulasi kegagalan eksekusi tindakan remediasi.');
     }
 
-    const afterState = await withTimeout(plan.execute(db), timeoutMs, actionKey);
+    const rawAfterState = await withTimeout(plan.execute(db), timeoutMs, actionKey);
+    const afterState = sanitizeEvidenceObject(rawAfterState);
 
-    const verification =
+    const rawVerification =
       params.forceVerificationFailure || registeredHooks.forceVerificationFailureForTest
         ? { ok: false, detail: 'Verifikasi pasca-perbaikan gagal pada pengujian otomatis.' }
         : await withTimeout(plan.verify(db), timeoutMs, `${actionKey}:verify`);
+    const verification = {
+      ok: rawVerification.ok,
+      detail: sanitizeTelemetryString(rawVerification.detail, 500),
+    };
 
     if (!verification.ok) {
-      const rollbackMsg = await plan.rollback(db, beforeState);
+      const rollbackMsg = sanitizeTelemetryString(await plan.rollback(db, beforeState), 500);
       const completed = updateRemediationAction(
         record.id,
         {
@@ -488,14 +494,20 @@ export async function runRemediationPipeline(params: {
 
     return completed;
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Error tidak dikenal saat remediasi.';
+    const errMsg = sanitizeTelemetryString(
+      err instanceof Error ? err.message : 'Error tidak dikenal saat remediasi.',
+      400
+    );
     let rollbackDetail = 'Rollback gagal dijalankan.';
     let rollbackSucceeded = false;
     try {
-      rollbackDetail = await plan.rollback(db, beforeState);
+      rollbackDetail = sanitizeTelemetryString(await plan.rollback(db, beforeState), 400);
       rollbackSucceeded = true;
     } catch (rbErr) {
-      rollbackDetail = `Rollback error: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`;
+      rollbackDetail = sanitizeTelemetryString(
+        `Rollback error: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`,
+        400
+      );
     }
 
     const completed = updateRemediationAction(
@@ -614,6 +626,8 @@ export function rejectPendingRemediation(params: {
   );
   const nowISO = new Date().toISOString();
 
+  const safeReason = params.reason ? sanitizeTelemetryString(params.reason, 300) : '';
+
   if (pending) {
     updateRemediationAction(
       pending.id,
@@ -622,7 +636,7 @@ export function rejectPendingRemediation(params: {
         mode: 'REJECTED',
         approvedBy: params.adminUsername,
         status: 'DENIED',
-        errorMessage: params.reason || `Ditolak oleh admin ${params.adminUsername}.`,
+        errorMessage: safeReason || `Ditolak oleh admin ${params.adminUsername}.`,
       },
       db
     );
@@ -632,7 +646,7 @@ export function rejectPendingRemediation(params: {
     incident.id,
     {
       status: 'ESCALATED',
-      actionTaken: `Rekomendasi tindakan ditolak admin ${params.adminUsername}${params.reason ? `: ${params.reason}` : ''}`,
+      actionTaken: `Rekomendasi tindakan ditolak admin ${params.adminUsername}${safeReason ? `: ${safeReason}` : ''}`,
       adminActionRequired: true,
       approvedBy: params.adminUsername,
       approvedAt: nowISO,
@@ -645,7 +659,7 @@ export function rejectPendingRemediation(params: {
     eventType: 'REMEDIATION_REJECTED_BY_ADMIN',
     targetId: incident.id,
     summary: `Admin ${params.adminUsername} menolak tindakan pada ${incident.id}.`,
-    payload: { reason: params.reason ?? '' },
+    payload: { reason: safeReason },
     alsoWriteCoreAudit: true,
     db,
   });

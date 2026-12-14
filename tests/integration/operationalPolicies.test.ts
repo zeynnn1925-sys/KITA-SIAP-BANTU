@@ -19,6 +19,8 @@ describe('Operational Governance & Owner Policies Integration (12 Owner Decision
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'AdminPasscode#2026';
     process.env.KSB_WEBHOOK_SECRET = 'webhook-secret-testing-12345';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
   });
 
   afterEach(() => {

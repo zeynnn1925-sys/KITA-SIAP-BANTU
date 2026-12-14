@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { SheetsMirrorStatus } from '../../src/types.ts';
 import { sanitizeSpreadsheetCell } from '../../src/utils/format.ts';
 import { getDb } from '../db/database.ts';
+import { logEvent } from '../security/logger.ts';
 
 const ORDERS_TAB_HEADERS = [
   'ID',
@@ -386,7 +387,12 @@ export function enqueueSheetsSync(
       ) VALUES (?, ?, ?, 'pending', 0, ?, NULL, ?, ?)`
     ).run(orderId, operation, JSON.stringify(payload), nowISO, nowISO, nowISO);
   } catch (err) {
-    console.error('Gagal memasukkan antrean mirror Sheets:', err);
+    logEvent(
+      'error',
+      'sheets_queue_enqueue_failed',
+      { operation, orderId, error: err },
+      { channel: 'lifecycle' }
+    );
   }
 }
 

@@ -23,6 +23,8 @@ describe('Phase 4 Batch 5: Backup Verification, Leak Prevention, 409 Ledger Guar
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'OwnerBackupPass#2026';
     process.env.KSB_BACKUP_ENCRYPTION_KEY = 'backup-master-key-0123456789abcdef';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
     bootstrapPhase4Schema(getDb());
   });
 
@@ -177,6 +179,8 @@ describe('Phase 4 Batch 5: Backup Verification, Leak Prevention, 409 Ledger Guar
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'OwnerBackupPass#2026';
     process.env.KSB_BACKUP_ENCRYPTION_KEY = 'backup-master-key-0123456789abcdef';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
     bootstrapPhase4Schema(getDb());
 
     const freshApp = createApp({ isProd: true, trustProxy: false });

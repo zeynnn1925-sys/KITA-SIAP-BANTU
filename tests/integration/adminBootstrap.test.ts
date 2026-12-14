@@ -14,16 +14,24 @@ describe('SEC-02 Integration: First-Boot Admin Takeover Prevention', () => {
     envHandle.cleanup();
   });
 
-  it('fails fast in production when required secrets are missing', () => {
+  it('fails fast in production when required secrets or canonical URL are missing', () => {
     expect(() => createApp({ isProd: true })).toThrow(/KSB_SESSION_SECRET/);
 
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     expect(() => createApp({ isProd: true })).toThrow(/KSB_ADMIN_BOOTSTRAP_TOKEN/);
+
+    process.env.KSB_ADMIN_BOOTSTRAP_TOKEN = 'one-time-bootstrap-secret-2026';
+    expect(() => createApp({ isProd: true })).toThrow(/BETTER_AUTH_SECRET/);
+
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    expect(() => createApp({ isProd: true })).toThrow(/BETTER_AUTH_URL/);
   });
 
   it('rejects anonymous or invalid-token setup in production, permits single authorized bootstrap, and rejects subsequent attempts', async () => {
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_BOOTSTRAP_TOKEN = 'one-time-bootstrap-secret-2026';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
 
     const app = createApp({ isProd: true, trustProxy: false });
 

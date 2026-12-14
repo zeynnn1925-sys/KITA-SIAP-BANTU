@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { getDb } from '../db/database.ts';
 import { isProtectedLivePreviewPath } from '../db/migrationEngine.ts';
+import { sanitizeEvidenceObject, sanitizeTelemetryString } from './sanitizer.ts';
 import type {
   SentinelAiDiagnosis,
   SentinelAuditTrailRecord,
@@ -252,13 +253,17 @@ export function appendSentinelAuditTrail(params: {
 }): SentinelAuditTrailRecord {
   const db = ensureSentinelSchema(params.db);
   const nowISO = new Date().toISOString();
-  const payloadJson = JSON.stringify(params.payload ?? {});
+  const safeActor = sanitizeTelemetryString(params.actor, 120);
+  const safeTargetId = sanitizeTelemetryString(params.targetId, 120);
+  const safeSummary = sanitizeTelemetryString(params.summary, 600);
+  const safePayload = sanitizeEvidenceObject(params.payload ?? {});
+  const payloadJson = JSON.stringify(safePayload);
   const res = db
     .prepare(
       `INSERT INTO sentinel_audit_trail (event_at, actor, event_type, target_id, summary, payload_json)
        VALUES (?, ?, ?, ?, ?, ?)`
     )
-    .run(nowISO, params.actor, params.eventType, params.targetId, params.summary, payloadJson);
+    .run(nowISO, safeActor, params.eventType, safeTargetId, safeSummary, payloadJson);
 
   if (params.alsoWriteCoreAudit) {
     try {
@@ -267,10 +272,10 @@ export function appendSentinelAuditTrail(params: {
          VALUES (?, 'system', ?, ?, ?, ?, ?)`
       ).run(
         nowISO,
-        params.targetId,
+        safeTargetId,
         params.eventType,
-        params.actor,
-        params.summary,
+        safeActor,
+        safeSummary,
         payloadJson
       );
     } catch {
@@ -281,11 +286,11 @@ export function appendSentinelAuditTrail(params: {
   return {
     id: Number(res.lastInsertRowid),
     eventAt: nowISO,
-    actor: params.actor,
+    actor: safeActor,
     eventType: params.eventType,
-    targetId: params.targetId,
-    summary: params.summary,
-    payload: params.payload ?? {},
+    targetId: safeTargetId,
+    summary: safeSummary,
+    payload: safePayload,
   };
 }
 
@@ -359,6 +364,17 @@ export function findRecentOpenIncidentByFingerprint(
 
 export function insertIncident(record: SentinelIncidentRecord, dbArg?: DatabaseSync): SentinelIncidentRecord {
   const db = ensureSentinelSchema(dbArg);
+  const sanitizedRecord: SentinelIncidentRecord = {
+    ...record,
+    affectedModule: sanitizeTelemetryString(record.affectedModule, 120),
+    errorCode: record.errorCode ? sanitizeTelemetryString(record.errorCode, 80) : null,
+    errorDescription: sanitizeTelemetryString(record.errorDescription, 1200),
+    evidence: sanitizeEvidenceObject(record.evidence ?? {}),
+    rootCause: sanitizeTelemetryString(record.rootCause, 800),
+    businessImpact: sanitizeTelemetryString(record.businessImpact, 600),
+    aiDiagnosis: sanitizeEvidenceObject(record.aiDiagnosis) as unknown as SentinelAiDiagnosis,
+    actionTaken: sanitizeTelemetryString(record.actionTaken, 800),
+  };
   db.prepare(
     `INSERT INTO sentinel_incidents (
       id, fingerprint, created_at, updated_at, closed_at, status, severity,
@@ -368,32 +384,32 @@ export function insertIncident(record: SentinelIncidentRecord, dbArg?: DatabaseS
       verification_result, rollback_status, admin_action_required, approved_by, approved_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    record.id,
-    record.fingerprint,
-    record.createdAt,
-    record.updatedAt,
-    record.closedAt,
-    record.status,
-    record.severity,
-    record.sourceLayer,
-    record.affectedModule,
-    record.errorCode,
-    record.errorDescription,
-    record.occurrenceCount,
-    record.lastSeenAt,
-    record.requestId,
-    JSON.stringify(record.evidence),
-    record.rootCause,
-    record.businessImpact,
-    JSON.stringify(record.aiDiagnosis),
-    record.actionTaken,
-    record.verificationResult,
-    record.rollbackStatus,
-    record.adminActionRequired ? 1 : 0,
-    record.approvedBy,
-    record.approvedAt
+    sanitizedRecord.id,
+    sanitizedRecord.fingerprint,
+    sanitizedRecord.createdAt,
+    sanitizedRecord.updatedAt,
+    sanitizedRecord.closedAt,
+    sanitizedRecord.status,
+    sanitizedRecord.severity,
+    sanitizedRecord.sourceLayer,
+    sanitizedRecord.affectedModule,
+    sanitizedRecord.errorCode,
+    sanitizedRecord.errorDescription,
+    sanitizedRecord.occurrenceCount,
+    sanitizedRecord.lastSeenAt,
+    sanitizedRecord.requestId,
+    JSON.stringify(sanitizedRecord.evidence),
+    sanitizedRecord.rootCause,
+    sanitizedRecord.businessImpact,
+    JSON.stringify(sanitizedRecord.aiDiagnosis),
+    sanitizedRecord.actionTaken,
+    sanitizedRecord.verificationResult,
+    sanitizedRecord.rollbackStatus,
+    sanitizedRecord.adminActionRequired ? 1 : 0,
+    sanitizedRecord.approvedBy,
+    sanitizedRecord.approvedAt
   );
-  return record;
+  return sanitizedRecord;
 }
 
 export function updateIncidentFields(
@@ -422,9 +438,26 @@ export function updateIncidentFields(
   if (!current) return null;
 
   const updatedAt = new Date().toISOString();
+  const safePatch = { ...patch };
+  if (safePatch.evidence !== undefined) {
+    safePatch.evidence = sanitizeEvidenceObject(safePatch.evidence);
+  }
+  if (safePatch.rootCause !== undefined) {
+    safePatch.rootCause = sanitizeTelemetryString(safePatch.rootCause, 800);
+  }
+  if (safePatch.businessImpact !== undefined) {
+    safePatch.businessImpact = sanitizeTelemetryString(safePatch.businessImpact, 600);
+  }
+  if (safePatch.actionTaken !== undefined) {
+    safePatch.actionTaken = sanitizeTelemetryString(safePatch.actionTaken, 800);
+  }
+  if (safePatch.aiDiagnosis !== undefined) {
+    safePatch.aiDiagnosis = sanitizeEvidenceObject(safePatch.aiDiagnosis) as unknown as SentinelAiDiagnosis;
+  }
+
   const next: SentinelIncidentRecord = {
     ...current,
-    ...patch,
+    ...safePatch,
     updatedAt,
   };
 
@@ -482,26 +515,33 @@ export function insertSecurityAlert(
   dbArg?: DatabaseSync
 ): SentinelSecurityAlertRecord {
   const db = ensureSentinelSchema(dbArg);
+  const sanitizedAlert: SentinelSecurityAlertRecord = {
+    ...alert,
+    actorUsername: alert.actorUsername ? sanitizeTelemetryString(alert.actorUsername, 60) : null,
+    path: alert.path ? sanitizeTelemetryString(alert.path, 160) : null,
+    summary: sanitizeTelemetryString(alert.summary, 400),
+    evidence: sanitizeEvidenceObject(alert.evidence ?? {}),
+  };
   db.prepare(
     `INSERT INTO sentinel_security_alerts (
       id, incident_id, created_at, category, severity, actor_ip, actor_username,
       path, summary, evidence_json, blocked, acknowledged
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    alert.id,
-    alert.incidentId,
-    alert.createdAt,
-    alert.category,
-    alert.severity,
-    alert.actorIp,
-    alert.actorUsername,
-    alert.path,
-    alert.summary,
-    JSON.stringify(alert.evidence),
-    alert.blocked ? 1 : 0,
-    alert.acknowledged ? 1 : 0
+    sanitizedAlert.id,
+    sanitizedAlert.incidentId,
+    sanitizedAlert.createdAt,
+    sanitizedAlert.category,
+    sanitizedAlert.severity,
+    sanitizedAlert.actorIp,
+    sanitizedAlert.actorUsername,
+    sanitizedAlert.path,
+    sanitizedAlert.summary,
+    JSON.stringify(sanitizedAlert.evidence),
+    sanitizedAlert.blocked ? 1 : 0,
+    sanitizedAlert.acknowledged ? 1 : 0
   );
-  return alert;
+  return sanitizedAlert;
 }
 
 export function listSecurityAlerts(
@@ -555,6 +595,18 @@ export function insertRemediationAction(
   dbArg?: DatabaseSync
 ): SentinelRemediationActionRecord {
   const db = ensureSentinelSchema(dbArg);
+  const sanitizedAction: SentinelRemediationActionRecord = {
+    ...action,
+    beforeState: sanitizeEvidenceObject(action.beforeState ?? {}),
+    afterState: action.afterState ? sanitizeEvidenceObject(action.afterState) : null,
+    verificationDetail: action.verificationDetail
+      ? sanitizeTelemetryString(action.verificationDetail, 500)
+      : null,
+    rollbackDetail: action.rollbackDetail
+      ? sanitizeTelemetryString(action.rollbackDetail, 500)
+      : null,
+    errorMessage: action.errorMessage ? sanitizeTelemetryString(action.errorMessage, 500) : null,
+  };
   db.prepare(
     `INSERT INTO sentinel_remediation_actions (
       id, incident_id, created_at, completed_at, action_key, severity, mode,
@@ -562,25 +614,25 @@ export function insertRemediationAction(
       before_state_json, after_state_json, verification_detail, rollback_detail, error_message
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    action.id,
-    action.incidentId,
-    action.createdAt,
-    action.completedAt,
-    action.actionKey,
-    action.severity,
-    action.mode,
-    action.requestedBy,
-    action.approvedBy,
-    action.status,
-    action.attemptNumber,
-    action.timeoutMs,
-    JSON.stringify(action.beforeState),
-    action.afterState ? JSON.stringify(action.afterState) : null,
-    action.verificationDetail,
-    action.rollbackDetail,
-    action.errorMessage
+    sanitizedAction.id,
+    sanitizedAction.incidentId,
+    sanitizedAction.createdAt,
+    sanitizedAction.completedAt,
+    sanitizedAction.actionKey,
+    sanitizedAction.severity,
+    sanitizedAction.mode,
+    sanitizedAction.requestedBy,
+    sanitizedAction.approvedBy,
+    sanitizedAction.status,
+    sanitizedAction.attemptNumber,
+    sanitizedAction.timeoutMs,
+    JSON.stringify(sanitizedAction.beforeState),
+    sanitizedAction.afterState ? JSON.stringify(sanitizedAction.afterState) : null,
+    sanitizedAction.verificationDetail,
+    sanitizedAction.rollbackDetail,
+    sanitizedAction.errorMessage
   );
-  return action;
+  return sanitizedAction;
 }
 
 export function updateRemediationAction(
@@ -600,7 +652,28 @@ export function updateRemediationAction(
   const db = ensureSentinelSchema(dbArg);
   const existing = getRemediationById(id, db);
   if (!existing) return null;
-  const next: SentinelRemediationActionRecord = { ...existing, ...patch };
+  const safePatch = { ...patch };
+  if (safePatch.afterState !== undefined) {
+    safePatch.afterState = safePatch.afterState
+      ? sanitizeEvidenceObject(safePatch.afterState)
+      : null;
+  }
+  if (safePatch.verificationDetail !== undefined) {
+    safePatch.verificationDetail = safePatch.verificationDetail
+      ? sanitizeTelemetryString(safePatch.verificationDetail, 500)
+      : null;
+  }
+  if (safePatch.rollbackDetail !== undefined) {
+    safePatch.rollbackDetail = safePatch.rollbackDetail
+      ? sanitizeTelemetryString(safePatch.rollbackDetail, 500)
+      : null;
+  }
+  if (safePatch.errorMessage !== undefined) {
+    safePatch.errorMessage = safePatch.errorMessage
+      ? sanitizeTelemetryString(safePatch.errorMessage, 500)
+      : null;
+  }
+  const next: SentinelRemediationActionRecord = { ...existing, ...safePatch };
   db.prepare(
     `UPDATE sentinel_remediation_actions SET
       completed_at = ?,
@@ -677,27 +750,35 @@ export function insertNotification(
   dbArg?: DatabaseSync
 ): SentinelNotificationRecord {
   const db = ensureSentinelSchema(dbArg);
+  const sanitizedNotif: SentinelNotificationRecord = {
+    ...notif,
+    title: sanitizeTelemetryString(notif.title, 220),
+    affectedModule: sanitizeTelemetryString(notif.affectedModule, 120),
+    operationalImpact: sanitizeTelemetryString(notif.operationalImpact, 360),
+    aiActionSummary: sanitizeTelemetryString(notif.aiActionSummary, 360),
+    incidentLink: sanitizeTelemetryString(notif.incidentLink, 240),
+  };
   db.prepare(
     `INSERT INTO sentinel_notifications (
       id, incident_id, created_at, channel, delivery_status, title, severity,
       affected_module, operational_impact, ai_action_summary, resolution_status, incident_link, read_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    notif.id,
-    notif.incidentId,
-    notif.createdAt,
-    notif.channel,
-    notif.deliveryStatus,
-    notif.title,
-    notif.severity,
-    notif.affectedModule,
-    notif.operationalImpact,
-    notif.aiActionSummary,
-    notif.resolutionStatus,
-    notif.incidentLink,
-    notif.readAt
+    sanitizedNotif.id,
+    sanitizedNotif.incidentId,
+    sanitizedNotif.createdAt,
+    sanitizedNotif.channel,
+    sanitizedNotif.deliveryStatus,
+    sanitizedNotif.title,
+    sanitizedNotif.severity,
+    sanitizedNotif.affectedModule,
+    sanitizedNotif.operationalImpact,
+    sanitizedNotif.aiActionSummary,
+    sanitizedNotif.resolutionStatus,
+    sanitizedNotif.incidentLink,
+    sanitizedNotif.readAt
   );
-  return notif;
+  return sanitizedNotif;
 }
 
 export function listNotifications(

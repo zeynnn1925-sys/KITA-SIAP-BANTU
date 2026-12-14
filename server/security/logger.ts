@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { redactSecretsInString, redactSensitiveValue } from './redaction.ts';
+import { resolveRequestLogLevelConfig } from './startupConfig.ts';
 
 export class HttpError extends Error {
   readonly statusCode: number;
@@ -17,49 +19,84 @@ export interface CorrelatedRequest extends Request {
   requestId?: string;
 }
 
-const SENSITIVE_KEY_PATTERN =
-  /(passcode|password|token|secret|authorization|cookie|private_key|service_account|credential)/i;
+export type LogTelemetryChannel = 'request' | 'lifecycle' | 'security' | 'critical';
 
-export function redactSensitive(value: unknown, depth = 0): unknown {
-  if (depth > 6) return '[TRUNCATED]';
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string') {
-    if (value.length > 500) {
-      return `${value.slice(0, 180)}…[len:${value.length}]`;
-    }
-    return value;
+export interface LogEventOptions {
+  channel?: LogTelemetryChannel;
+}
+
+const CRITICAL_SECURITY_EVENTS = new Set<string>([
+  'sentinel_security_alert',
+  'security_audit_event',
+  'better_auth_session_blocked',
+  'better_auth_api_error',
+  'unhandled_express_error',
+  'server_startup_failed',
+  'backup_encryption_unconfigured',
+  'daily_backup_failed',
+  'secret_exposure_blocked',
+]);
+
+export function redactSensitive(value: unknown): unknown {
+  return redactSensitiveValue(value);
+}
+
+function resolveTelemetryChannel(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  explicitChannel?: LogTelemetryChannel
+): LogTelemetryChannel {
+  if (explicitChannel) return explicitChannel;
+  if (event === 'http_request') return 'request';
+  if (CRITICAL_SECURITY_EVENTS.has(event)) {
+    return event === 'server_startup_failed' ||
+      event === 'unhandled_express_error' ||
+      event === 'backup_encryption_unconfigured' ||
+      event === 'daily_backup_failed'
+      ? 'critical'
+      : 'security';
   }
-  if (typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    return value.slice(0, 50).map((item) => redactSensitive(item, depth + 1));
+  if (event === 'better_auth_log' && level !== 'info') {
+    return 'security';
   }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_KEY_PATTERN.test(k)) {
-      out[k] = '[REDACTED]';
-    } else {
-      out[k] = redactSensitive(v, depth + 1);
-    }
-  }
-  return out;
+  return 'lifecycle';
 }
 
 export function logEvent(
   level: 'info' | 'warn' | 'error',
   event: string,
-  meta?: Record<string, unknown>
+  meta?: Record<string, unknown>,
+  options?: LogEventOptions
 ): void {
-  const configuredLevel = String(process.env.KSB_REQUEST_LOG_LEVEL ?? '').trim().toLowerCase();
-  if (configuredLevel === 'silent') return;
-  if (configuredLevel === 'error' && level !== 'error') return;
-  if (configuredLevel === 'warn' && level === 'info') return;
-  if (process.env.VITEST === 'true' && level === 'info' && !configuredLevel) return;
+  const { level: configuredLevel, explicit } = resolveRequestLogLevelConfig(
+    process.env.NODE_ENV === 'production',
+    process.env.KSB_REQUEST_LOG_LEVEL
+  );
 
-  const entry = {
+  const channel = resolveTelemetryChannel(level, event, options?.channel);
+  const isCriticalOrSecurity = channel === 'security' || channel === 'critical';
+
+  // Ordinary request and lifecycle logs respect KSB_REQUEST_LOG_LEVEL and VITEST suppression;
+  // critical/security telemetry remains observable even when KSB_REQUEST_LOG_LEVEL=silent.
+  if (!isCriticalOrSecurity) {
+    if (configuredLevel === 'silent') return;
+    if (configuredLevel === 'error' && level !== 'error') return;
+    if (configuredLevel === 'warn' && level === 'info') return;
+    if (process.env.VITEST === 'true' && level === 'info' && !explicit) return;
+  }
+
+  const safeEvent = redactSecretsInString(event, { maxLength: 160 });
+  const redactedMeta = meta
+    ? (redactSensitiveValue(meta) as Record<string, unknown>)
+    : undefined;
+  const entry: Record<string, unknown> = {
+    ...(redactedMeta && typeof redactedMeta === 'object' && !Array.isArray(redactedMeta)
+      ? redactedMeta
+      : {}),
     ts: new Date().toISOString(),
     level,
-    event,
-    ...(meta ? (redactSensitive(meta) as Record<string, unknown>) : {}),
+    channel,
+    event: safeEvent,
   };
   const line = JSON.stringify(entry);
   if (level === 'error') {
@@ -95,14 +132,19 @@ export function requestCorrelationMiddleware(
     const level: 'info' | 'warn' | 'error' =
       status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info';
     if (req.path.startsWith('/api')) {
-      logEvent(level, 'http_request', {
-        requestId,
-        method: req.method,
-        path: req.path,
-        status,
-        durationMs,
-        ip: req.ip || req.socket?.remoteAddress || 'unknown',
-      });
+      logEvent(
+        level,
+        'http_request',
+        {
+          requestId,
+          method: req.method,
+          path: req.path,
+          status,
+          durationMs,
+          ip: req.ip || req.socket?.remoteAddress || 'unknown',
+        },
+        { channel: 'request' }
+      );
     }
   });
 

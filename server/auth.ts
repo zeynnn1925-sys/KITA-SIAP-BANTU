@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { OrderStatus } from '../src/types.ts';
 import { getDb } from './db/database.ts';
 import { hasTable } from './db/phase3LedgerAndInvoice.ts';
+import { logEvent } from './security/logger.ts';
 import {
   ALL_RBAC_ROLES,
   assertAuthorized,
@@ -11,6 +12,7 @@ import {
   type RbacRole,
 } from './security/rbacPolicy.ts';
 import { assertProductionSecurityConfig } from './security/startupConfig.ts';
+import { sanitizeEvidenceObject, sanitizeTelemetryString } from './sentinel/sanitizer.ts';
 
 const SETTING_ADMIN_HASH = 'admin_passcode_hash';
 const SETTING_BOOTSTRAP_CLAIMED = 'admin_bootstrap_used_at';
@@ -798,6 +800,24 @@ export function recordRbacSecurityAuditEvent(params: {
   summary: string;
   metadata?: Record<string, unknown>;
 }) {
+  const safeActor = sanitizeTelemetryString(params.actorUsername, 120);
+  const safeTargetId = sanitizeTelemetryString(params.targetId, 120);
+  const safeSummary = sanitizeTelemetryString(params.summary, 600);
+  const safeMetadata = sanitizeEvidenceObject(params.metadata ?? {});
+
+  logEvent(
+    params.action === 'RBAC_ACCESS_DENIED' ? 'warn' : 'info',
+    'security_audit_event',
+    {
+      action: params.action,
+      actor: safeActor,
+      targetId: safeTargetId,
+      summary: safeSummary,
+      metadata: safeMetadata,
+    },
+    { channel: 'security' }
+  );
+
   try {
     const db = getDb();
     db.prepare(
@@ -805,11 +825,11 @@ export function recordRbacSecurityAuditEvent(params: {
        VALUES (?, 'system', ?, ?, ?, ?, ?)`
     ).run(
       new Date().toISOString(),
-      params.targetId,
+      safeTargetId,
       params.action,
-      params.actorUsername,
-      params.summary,
-      JSON.stringify(params.metadata ?? {})
+      safeActor,
+      safeSummary,
+      JSON.stringify(safeMetadata)
     );
   } catch {
     // audit logging should not crash fail-closed auth handlers if DB is closing

@@ -15,6 +15,8 @@ describe('SEC-01 Integration: X-Forwarded-For spoofing cannot bypass rate limits
     process.env.KSB_SESSION_SECRET = 'test-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'PasscodeRahasia123!';
     process.env.KSB_WEBHOOK_SECRET = 'webhook-secret-testing-12345';
+    process.env.BETTER_AUTH_SECRET = 'test-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
   });
 
   afterEach(() => {

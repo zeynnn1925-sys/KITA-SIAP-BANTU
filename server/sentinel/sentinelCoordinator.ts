@@ -28,6 +28,7 @@ import {
   findRecentOpenIncidentByFingerprint,
   generateSentinelId,
   getIncidentById,
+  insertIncident,
   listDeadLetterJobs,
   listIncidents,
   listNotifications,
@@ -150,13 +151,18 @@ export async function reportAndHandleIncident(params: ReportIncidentInput): Prom
   const incidentId = generateSentinelId('INC');
   const nowISO = new Date().toISOString();
 
+  const sanitizedInputErrorMessage = sanitizeTelemetryString(params.errorMessage, 1500);
+  const sanitizedStackSummary = params.stackSummary
+    ? sanitizeTelemetryString(params.stackSummary, 1500)
+    : null;
+
   const diagnosis = await diagnoseIncidentWithSentinel({
     incidentId,
     sourceLayer: params.sourceLayer,
     affectedModule: sanitizedModule,
     errorCode: sanitizedCode,
-    errorMessage: params.errorMessage,
-    stackSummary: params.stackSummary,
+    errorMessage: sanitizedInputErrorMessage,
+    stackSummary: sanitizedStackSummary,
     evidence: sanitizedEvidence,
     requestedSeverity: params.requestedSeverity,
     useGemini: params.useGemini ?? true,
@@ -204,42 +210,8 @@ export async function reportAndHandleIncident(params: ReportIncidentInput): Prom
     approvedAt: null,
   };
 
-  // Persist initial incident record before running policy/remediation
-  const inserted = db.prepare(
-    `INSERT INTO sentinel_incidents (
-      id, fingerprint, created_at, updated_at, closed_at, status, severity,
-      source_layer, affected_module, error_code, error_description,
-      occurrence_count, last_seen_at, request_id, evidence_json,
-      root_cause, business_impact, ai_diagnosis_json, action_taken,
-      verification_result, rollback_status, admin_action_required, approved_by, approved_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-  inserted.run(
-    initialRecord.id,
-    initialRecord.fingerprint,
-    initialRecord.createdAt,
-    initialRecord.updatedAt,
-    initialRecord.closedAt,
-    initialRecord.status,
-    initialRecord.severity,
-    initialRecord.sourceLayer,
-    initialRecord.affectedModule,
-    initialRecord.errorCode,
-    initialRecord.errorDescription,
-    initialRecord.occurrenceCount,
-    initialRecord.lastSeenAt,
-    initialRecord.requestId,
-    JSON.stringify(initialRecord.evidence),
-    initialRecord.rootCause,
-    initialRecord.businessImpact,
-    JSON.stringify(initialRecord.aiDiagnosis),
-    initialRecord.actionTaken,
-    initialRecord.verificationResult,
-    initialRecord.rollbackStatus,
-    initialRecord.adminActionRequired ? 1 : 0,
-    initialRecord.approvedBy,
-    initialRecord.approvedAt
-  );
+  // Persist initial incident record before running policy/remediation (enforces store-level sanitization)
+  insertIncident(initialRecord, db);
 
   if (diagnosis.promptInjectionDetected) {
     try {
@@ -374,12 +346,13 @@ export function closeIncidentByAdmin(params: {
     db
   )!;
 
+  const safeNote = params.note ? sanitizeTelemetryString(params.note, 300) : '';
   appendSentinelAuditTrail({
     actor: params.adminUsername,
     eventType: 'SENTINEL_INCIDENT_CLOSED',
     targetId: existing.id,
     summary: `Admin ${params.adminUsername} menutup insiden ${existing.id}.`,
-    payload: { note: params.note ?? '' },
+    payload: { note: safeNote },
     alsoWriteCoreAudit: true,
     db,
   });

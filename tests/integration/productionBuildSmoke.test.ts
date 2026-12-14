@@ -74,6 +74,8 @@ describe('Phase 3 Production Server Build Smoke Test (SYS-03)', () => {
     delete failEnv.VITEST;
     delete failEnv.KSB_DISABLE_AUTOSTART;
     delete failEnv.KSB_SESSION_SECRET;
+    delete failEnv.BETTER_AUTH_SECRET;
+    delete failEnv.BETTER_AUTH_URL;
 
     const failExitCode = await new Promise<number | null>((resolve) => {
       const proc = spawn(process.execPath, [compiledEntry], {
@@ -98,6 +100,8 @@ describe('Phase 3 Production Server Build Smoke Test (SYS-03)', () => {
       KSB_TRUST_PROXY: 'false',
       KSB_SESSION_SECRET: 'compiled-prod-smoke-session-secret-0123456789abcdef',
       KSB_ADMIN_PASSCODE: 'CompiledSmoke#2026',
+      BETTER_AUTH_SECRET: 'compiled-prod-smoke-ba-secret-0123456789abcdef',
+      BETTER_AUTH_URL: 'https://admin.kitasiapbantu.id',
     };
     delete prodEnv.VITEST;
     delete prodEnv.KSB_DISABLE_AUTOSTART;

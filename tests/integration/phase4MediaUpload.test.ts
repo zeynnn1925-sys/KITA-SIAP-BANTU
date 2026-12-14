@@ -19,6 +19,8 @@ describe('Phase 4 Batch 4: Real Multipart Binary Upload, MIME Spoofing Preventio
     envHandle = setupIsolatedTestEnv();
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'AdminMediaPass#2026';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
     bootstrapPhase4Schema(getDb());
   });
 

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { buildBackupPayload, checkSqliteIntegrity, verifyBackupBundle } from '../db/backup.ts';
 import { getDb } from '../db/database.ts';
+import { sanitizeEvidenceObject, sanitizeTelemetryString } from './sanitizer.ts';
 import {
   appendSentinelAuditTrail,
   ensureSentinelSchema,
@@ -83,7 +84,7 @@ class CircuitBreakerRegistry {
     const nowISO = new Date().toISOString();
     breaker.consecutiveFailures += 1;
     breaker.lastFailureAt = nowISO;
-    breaker.lastError = errorMessage.slice(0, 240);
+    breaker.lastError = sanitizeTelemetryString(errorMessage, 240);
 
     if (breaker.state === 'HALF_OPEN' || breaker.consecutiveFailures >= breaker.failureThreshold) {
       breaker.state = 'OPEN';
@@ -98,7 +99,7 @@ class CircuitBreakerRegistry {
     breaker.state = 'OPEN';
     breaker.openedAt = nowISO;
     breaker.lastFailureAt = nowISO;
-    breaker.lastError = reason.slice(0, 240);
+    breaker.lastError = sanitizeTelemetryString(reason, 240);
     return { ...breaker };
   }
 
@@ -181,7 +182,7 @@ export function enqueueRetryJob(params: {
   const nextRetryAt = new Date(nowMs + Math.max(0, params.delayMs ?? 0)).toISOString();
   const id = generateSentinelId('JOB');
   const maxAttempts = Math.max(1, Math.min(10, params.maxAttempts ?? 3));
-  const payload = params.payload ?? {};
+  const payload = sanitizeEvidenceObject(params.payload ?? {});
 
   db.prepare(
     `INSERT INTO sentinel_retry_queue (
@@ -265,7 +266,11 @@ export async function processRetryQueueTick(
       ).run(doneISO, job.id);
       completed += 1;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = sanitizeTelemetryString(
+        err instanceof Error ? err.message : String(err),
+        500
+      );
+      const safePayload = sanitizeEvidenceObject(job.payload ?? {});
       const nextAttempts = job.attempts + 1;
       const failISO = new Date().toISOString();
 
@@ -275,7 +280,7 @@ export async function processRetryQueueTick(
           `UPDATE sentinel_retry_queue
            SET status = 'dead_letter', attempts = ?, last_error = ?, updated_at = ?
            WHERE id = ?`
-        ).run(nextAttempts, errMsg.slice(0, 500), failISO, job.id);
+        ).run(nextAttempts, errMsg, failISO, job.id);
 
         db.prepare(
           `INSERT INTO sentinel_dead_letter_queue (
@@ -285,9 +290,9 @@ export async function processRetryQueueTick(
           dlqId,
           job.id,
           job.jobType,
-          JSON.stringify(job.payload),
+          JSON.stringify(safePayload),
           nextAttempts,
-          errMsg.slice(0, 500),
+          errMsg,
           failISO
         );
 
@@ -307,7 +312,7 @@ export async function processRetryQueueTick(
           `UPDATE sentinel_retry_queue
            SET status = 'pending', attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
            WHERE id = ?`
-        ).run(nextAttempts, nextRetryAt, errMsg.slice(0, 500), failISO, job.id);
+        ).run(nextAttempts, nextRetryAt, errMsg, failISO, job.id);
       }
     }
   }

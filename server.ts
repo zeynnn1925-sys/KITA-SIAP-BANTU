@@ -23,6 +23,23 @@ import {
   validateAdminProductionStartup,
   verifyTechAccessToken,
 } from './server/auth.ts';
+import { toNodeHandler } from 'better-auth/node';
+import { verifyPassword } from 'better-auth/crypto';
+import {
+  BETTER_AUTH_CLIENT_IP_HEADER,
+  createBetterAuthInstance,
+  hasBetterAuthTables,
+  validateBetterAuthSecurityConfig,
+} from './server/auth/betterAuth.ts';
+import {
+  checkSensitiveEndpointPolicy,
+  evaluateIdentityAccess,
+  evaluateSessionAssurance,
+  refreshSessionReauthentication,
+  resolveLinkedOperatorIdentity,
+  resolveSensitiveAuthPolicy,
+  upgradeSessionAssuranceAfterTwoFactor,
+} from './server/auth/sessionAssurance.ts';
 import {
   assertAuthorized,
   hasPermission,
@@ -125,6 +142,7 @@ import {
 import {
   resolveTrustProxyConfig,
   type TrustProxyValue,
+  validateStartupEnumConfig,
 } from './server/security/startupConfig.ts';
 import {
   MultipartParseError,
@@ -151,7 +169,29 @@ import type {
   ServiceTariffCategory,
 } from './src/types.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        return parsed;
+      }
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        return parsed;
+      }
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  return Number.isInteger(envPort) && envPort > 0 && envPort <= 65535
+    ? envPort
+    : 3000;
+}
+
+const PORT = resolveServerPort();
 const ADMIN_SESSION_COOKIE = 'ksb_admin_session';
 const SESSION_COOKIE_MAX_AGE_SEC = 24 * 60 * 60;
 
@@ -187,14 +227,552 @@ export function createApp(options?: CreateAppOptions) {
   // Initialize SQLite database and enforce fail-fast production security config
   getDb();
   validateAdminProductionStartup(IS_PROD);
+  validateStartupEnumConfig(IS_PROD);
+  validateBetterAuthSecurityConfig({
+    isProd: IS_PROD,
+    betterAuthSecret: process.env.BETTER_AUTH_SECRET,
+    sessionSecret: process.env.KSB_SESSION_SECRET,
+    betterAuthUrl: process.env.BETTER_AUTH_URL,
+    trustedOriginsRaw: process.env.BETTER_AUTH_TRUSTED_ORIGINS,
+    rpId: process.env.BETTER_AUTH_RP_ID,
+  });
   resolveSentinelDb();
+
+  const reauthLockouts = new AuthLockoutLimiter({
+    windowMs: ADMIN_WINDOW_MS,
+    maxFailures: ADMIN_MAX_FAILURES,
+    lockoutMs: ADMIN_LOCKOUT_MS,
+    maxEntries,
+  });
+
+  const betterAuthInstance = createBetterAuthInstance({
+    db: getDb(),
+    isProd: IS_PROD,
+  });
+  const betterAuthNodeHandler = toNodeHandler({
+    handler: async (webReq: globalThis.Request) => {
+      const authDb = getDb();
+      let reqPath = '';
+      try {
+        reqPath = new URL(webReq.url).pathname;
+      } catch {
+        reqPath = '';
+      }
+      const subPath = reqPath.startsWith('/api/auth')
+        ? reqPath.slice('/api/auth'.length).toLowerCase()
+        : reqPath.toLowerCase();
+      const reqMethod = webReq.method.toUpperCase();
+      const clientIp = webReq.headers.get(BETTER_AUTH_CLIENT_IP_HEADER) ?? 'unknown';
+
+      const jsonAuthResponse = (
+        payload: unknown,
+        status = 200,
+        extraHeaders?: HeadersInit
+      ): globalThis.Response => {
+        const headers = new Headers(extraHeaders);
+        headers.set('content-type', 'application/json; charset=utf-8');
+        return new globalThis.Response(JSON.stringify(payload), { status, headers });
+      };
+
+      const logAuthBlockAlert = (
+        category: 'unauthorized_access' | 'privilege_escalation',
+        summary: string,
+        evidence: Record<string, unknown>
+      ) => {
+        try {
+          recordSecurityAlert({
+            category,
+            severity: category === 'privilege_escalation' ? 'HIGH' : 'MEDIUM',
+            actorIp: clientIp,
+            path: reqPath,
+            summary,
+            evidence,
+            blocked: true,
+            db: resolveSentinelDb(),
+          });
+        } catch {
+          // non-fatal
+        }
+      };
+
+      // Explicit KSB session assurance inspection endpoint
+      if (reqMethod === 'GET' && subPath === '/ksb/session-assurance') {
+        const existingSession = await betterAuthInstance.api.getSession({
+          headers: webReq.headers,
+        });
+        if (!existingSession?.session?.id || !existingSession?.user?.id) {
+          return jsonAuthResponse(
+            {
+              authenticated: false,
+              error: 'Sesi autentikasi tidak ditemukan.',
+              code: 'SESSION_INVALID',
+            },
+            401
+          );
+        }
+        const evalResult = evaluateSessionAssurance(authDb, {
+          sessionId: existingSession.session.id,
+          userId: existingSession.user.id,
+        });
+        if (!evalResult.sessionValid) {
+          return jsonAuthResponse(
+            {
+              ...evalResult,
+              error: 'Sesi autentikasi tidak valid atau telah kedaluwarsa.',
+              code: 'SESSION_INVALID',
+            },
+            401
+          );
+        }
+        if (!evalResult.identityAllowed) {
+          return jsonAuthResponse(
+            {
+              ...evalResult,
+              error: 'Akun tidak memenuhi syarat akses autentikasi admin.',
+              code: evalResult.identityDenyCode ?? 'ACCOUNT_FORBIDDEN',
+            },
+            403
+          );
+        }
+        return jsonAuthResponse(evalResult, 200);
+      }
+
+      // Explicit KSB step-up / reauthentication endpoint (password or TOTP)
+      if (reqMethod === 'POST' && subPath === '/ksb/reauthenticate') {
+        const existingSession = await betterAuthInstance.api.getSession({
+          headers: webReq.headers,
+        });
+        if (!existingSession?.session?.id || !existingSession?.user?.id) {
+          return jsonAuthResponse(
+            {
+              error: 'Sesi autentikasi diperlukan untuk melakukan reautentikasi.',
+              code: 'SESSION_INVALID',
+            },
+            401
+          );
+        }
+        const evalBefore = evaluateSessionAssurance(authDb, {
+          sessionId: existingSession.session.id,
+          userId: existingSession.user.id,
+        });
+        if (!evalBefore.sessionValid) {
+          return jsonAuthResponse(
+            {
+              error: 'Sesi autentikasi tidak valid atau telah kedaluwarsa.',
+              code: 'SESSION_INVALID',
+            },
+            401
+          );
+        }
+        if (!evalBefore.identityAllowed) {
+          return jsonAuthResponse(
+            {
+              error: 'Akun tidak memenuhi syarat akses autentikasi admin.',
+              code: evalBefore.identityDenyCode ?? 'ACCOUNT_FORBIDDEN',
+            },
+            403
+          );
+        }
+
+        const lockoutKey = `${existingSession.user.id}:${clientIp}`;
+        const lockoutRemainingMs = reauthLockouts.getLockoutRemainingMs(lockoutKey);
+        if (lockoutRemainingMs > 0) {
+          return jsonAuthResponse(
+            {
+              error: 'Terlalu banyak percobaan reautentikasi. Silakan coba lagi nanti.',
+              code: 'TOO_MANY_REQUESTS',
+              retryAfterSeconds: Math.ceil(lockoutRemainingMs / 1000),
+            },
+            429
+          );
+        }
+
+        let body: Record<string, unknown> = {};
+        try {
+          const parsed = (await webReq.json()) as unknown;
+          if (parsed && typeof parsed === 'object') {
+            body = parsed as Record<string, unknown>;
+          }
+        } catch {
+          return jsonAuthResponse(
+            { error: 'Payload reautentikasi harus berupa JSON.', code: 'INVALID_PAYLOAD' },
+            400
+          );
+        }
+
+        const totpCode =
+          typeof body.totpCode === 'string' && body.totpCode.trim().length > 0
+            ? body.totpCode.trim()
+            : null;
+        const password =
+          typeof body.password === 'string' && body.password.length > 0 ? body.password : null;
+
+        if (!totpCode && !password) {
+          return jsonAuthResponse(
+            {
+              error: 'Masukkan kata sandi atau kode TOTP untuk melakukan reautentikasi.',
+              code: 'REAUTH_CREDENTIAL_REQUIRED',
+            },
+            400
+          );
+        }
+
+        if (totpCode) {
+          if (!evalBefore.mfaEnabled) {
+            return jsonAuthResponse(
+              {
+                error: 'Autentikasi dua faktor (TOTP) belum aktif pada akun ini.',
+                code: 'TWO_FACTOR_NOT_ENABLED',
+              },
+              400
+            );
+          }
+          try {
+            await betterAuthInstance.api.verifyTOTP({
+              body: { code: totpCode },
+              headers: webReq.headers,
+            });
+          } catch {
+            reauthLockouts.recordFailure(lockoutKey);
+            logAuthBlockAlert(
+              'unauthorized_access',
+              `Reautentikasi TOTP gagal pada ${reqPath}.`,
+              { userId: existingSession.user.id, method: 'totp' }
+            );
+            return jsonAuthResponse(
+              {
+                error: 'Kode TOTP reautentikasi tidak valid.',
+                code: 'INVALID_REAUTHENTICATION',
+              },
+              401
+            );
+          }
+          reauthLockouts.clear(lockoutKey);
+          refreshSessionReauthentication(authDb, {
+            sessionId: existingSession.session.id,
+            userId: existingSession.user.id,
+            elevateMfaVerified: true,
+          });
+          const updated = evaluateSessionAssurance(authDb, {
+            sessionId: existingSession.session.id,
+            userId: existingSession.user.id,
+          });
+          return jsonAuthResponse({ reauthenticated: true, assurance: updated }, 200);
+        }
+
+        // Password verification branch
+        const accountRow = authDb
+          .prepare(
+            `SELECT password FROM "ba_account"
+             WHERE "userId" = ? AND "providerId" = 'credential'
+             LIMIT 1`
+          )
+          .get(existingSession.user.id) as { password?: string | null } | undefined;
+
+        const validPass =
+          typeof accountRow?.password === 'string' && accountRow.password.length > 0
+            ? await verifyPassword({ hash: accountRow.password, password: password! })
+            : false;
+
+        if (!validPass) {
+          reauthLockouts.recordFailure(lockoutKey);
+          logAuthBlockAlert(
+            'unauthorized_access',
+            `Reautentikasi kata sandi gagal pada ${reqPath}.`,
+            { userId: existingSession.user.id, method: 'password' }
+          );
+          return jsonAuthResponse(
+            {
+              error: 'Kata sandi reautentikasi tidak valid.',
+              code: 'INVALID_REAUTHENTICATION',
+            },
+            401
+          );
+        }
+
+        reauthLockouts.clear(lockoutKey);
+        refreshSessionReauthentication(authDb, {
+          sessionId: existingSession.session.id,
+          userId: existingSession.user.id,
+          elevateMfaVerified: false,
+        });
+        const updated = evaluateSessionAssurance(authDb, {
+          sessionId: existingSession.session.id,
+          userId: existingSession.user.id,
+        });
+        return jsonAuthResponse({ reauthenticated: true, assurance: updated }, 200);
+      }
+
+      // Pre-handler identity eligibility check on Passkey login before issuing any session
+      if (reqMethod === 'POST' && subPath === '/passkey/verify-authentication') {
+        try {
+          const clonedBody = (await webReq.clone().json()) as {
+            response?: { id?: unknown };
+          } | null;
+          const credId = clonedBody?.response?.id;
+          if (typeof credId === 'string' && credId.length > 0) {
+            const pkOwner = authDb
+              .prepare(
+                `SELECT u.id, u.email, u."twoFactorEnabled"
+                 FROM "ba_passkey" p
+                 JOIN "ba_user" u ON u.id = p."userId"
+                 WHERE p."credentialID" = ?
+                 LIMIT 1`
+              )
+              .get(credId) as
+              | { id: string; email: string; twoFactorEnabled: number }
+              | undefined;
+            if (pkOwner) {
+              const linkedOp = resolveLinkedOperatorIdentity(authDb, pkOwner.id, pkOwner.email);
+              const access = evaluateIdentityAccess(pkOwner, linkedOp);
+              if (!access.allowed) {
+                logAuthBlockAlert(
+                  'unauthorized_access',
+                  `Login Passkey ditolak (${access.code}) untuk identitas nonaktif/terbatas.`,
+                  { userId: pkOwner.id, code: access.code }
+                );
+                return jsonAuthResponse(
+                  {
+                    error: 'Akun tidak memenuhi syarat akses autentikasi admin.',
+                    code: access.code ?? 'ACCOUNT_FORBIDDEN',
+                  },
+                  403
+                );
+              }
+            }
+          }
+        } catch {
+          // Let Better Auth validate malformed WebAuthn payloads
+        }
+      }
+
+      // Check existing session once for pre-handler gates and post-handler two-factor step-up
+      const isTwoFactorVerify =
+        reqMethod === 'POST' &&
+        (subPath === '/two-factor/verify-totp' ||
+          subPath === '/two-factor/verify-backup-code');
+
+      let preSession:
+        | { session: { id: string; userId: string }; user: { id: string } }
+        | null = null;
+      const mayHavePolicy =
+        isTwoFactorVerify || resolveSensitiveAuthPolicy(reqMethod, subPath, true) !== null;
+      if (mayHavePolicy) {
+        const fetched = await betterAuthInstance.api.getSession({ headers: webReq.headers });
+        if (fetched?.session?.id && fetched?.user?.id) {
+          preSession = fetched;
+        }
+      }
+
+      let preAuthMethod:
+        | 'password'
+        | 'password_totp'
+        | 'password_backup_code'
+        | 'passkey'
+        | 'passkey_totp'
+        | 'passkey_backup_code'
+        | 'unknown'
+        | undefined;
+      if (isTwoFactorVerify && preSession) {
+        const evalResult = evaluateSessionAssurance(authDb, {
+          sessionId: preSession.session.id,
+          userId: preSession.user.id,
+        });
+        preAuthMethod = evalResult.authMethod;
+        if (!evalResult.sessionValid) {
+          return jsonAuthResponse(
+            {
+              error: 'Sesi autentikasi tidak valid atau telah kedaluwarsa.',
+              code: 'SESSION_INVALID',
+            },
+            401
+          );
+        }
+        if (!evalResult.identityAllowed) {
+          logAuthBlockAlert(
+            'unauthorized_access',
+            `Verifikasi 2FA ditolak (${evalResult.identityDenyCode}) untuk identitas diblokir.`,
+            { userId: preSession.user.id, code: evalResult.identityDenyCode }
+          );
+          return jsonAuthResponse(
+            {
+              error: 'Akun tidak memenuhi syarat akses autentikasi admin.',
+              code: evalResult.identityDenyCode ?? 'ACCOUNT_FORBIDDEN',
+            },
+            403
+          );
+        }
+      }
+
+      if (mayHavePolicy && !isTwoFactorVerify) {
+        if (!preSession) {
+          logAuthBlockAlert(
+            'unauthorized_access',
+            `Akses endpoint sensitif ${reqMethod} ${reqPath} tanpa sesi ditolak.`,
+            { method: reqMethod, path: reqPath }
+          );
+          return jsonAuthResponse(
+            {
+              error: 'Sesi autentikasi diperlukan untuk mengakses endpoint ini.',
+              code: 'SESSION_INVALID',
+            },
+            401
+          );
+        }
+        const evalResult = evaluateSessionAssurance(authDb, {
+          sessionId: preSession.session.id,
+          userId: preSession.user.id,
+        });
+        const policy = resolveSensitiveAuthPolicy(reqMethod, subPath, evalResult.mfaEnabled);
+        if (policy) {
+          const gate = checkSensitiveEndpointPolicy(evalResult, policy);
+          if (!gate.allowed) {
+            logAuthBlockAlert(
+              gate.code === 'MFA_ASSURANCE_REQUIRED' ||
+                gate.code === 'MFA_POLICY_MANDATORY'
+                ? 'privilege_escalation'
+                : 'unauthorized_access',
+              `Endpoint sensitif ${reqMethod} ${reqPath} ditolak (${gate.code}).`,
+              {
+                userId: evalResult.userId,
+                sessionId: evalResult.sessionId,
+                authMethod: evalResult.authMethod,
+                mfaVerified: evalResult.mfaVerified,
+                reauthFresh: evalResult.reauthFresh,
+                code: gate.code,
+              }
+            );
+            return jsonAuthResponse(
+              {
+                error: gate.error,
+                code: gate.code,
+                authMethod: evalResult.authMethod,
+                mfaVerified: evalResult.mfaVerified,
+                mfaSatisfied: evalResult.mfaSatisfied,
+                reauthFresh: evalResult.reauthFresh,
+              },
+              gate.status
+            );
+          }
+        }
+      }
+
+      const response = await betterAuthInstance.handler(webReq);
+
+      if (
+        reqPath === '/api/auth/sign-in/email' &&
+        (response.status === 400 || response.status === 401 || response.status === 403)
+      ) {
+        return jsonAuthResponse(
+          {
+            error: 'Email atau kata sandi tidak valid.',
+            message: 'Email atau kata sandi tidak valid.',
+            code: 'INVALID_CREDENTIALS',
+          },
+          401
+        );
+      }
+
+      // Passkey authentication NEVER satisfies KSB MFA assurance on its own
+      if (subPath === '/passkey/verify-authentication' && response.status === 200) {
+        try {
+          const payload = (await response.json()) as {
+            session?: { id?: string; userId?: string };
+            user?: { id?: string };
+          } & Record<string, unknown>;
+          const sessionId = payload?.session?.id;
+          const userId = payload?.user?.id ?? payload?.session?.userId;
+          if (typeof sessionId === 'string' && typeof userId === 'string') {
+            const evalAfter = evaluateSessionAssurance(authDb, { sessionId, userId });
+            if (!evalAfter.identityAllowed) {
+              authDb.prepare('DELETE FROM "ba_session" WHERE id = ?').run(sessionId);
+              return jsonAuthResponse(
+                {
+                  error: 'Akun tidak memenuhi syarat akses autentikasi admin.',
+                  code: evalAfter.identityDenyCode ?? 'ACCOUNT_FORBIDDEN',
+                },
+                403
+              );
+            }
+            return jsonAuthResponse(
+              {
+                ...payload,
+                authMethod: 'passkey',
+                mfaVerified: false,
+                mfaAssuranceRequired: evalAfter.mfaRequired,
+                requiresMfaStepUp: evalAfter.requiresMfaStepUp,
+                mfaSatisfied: evalAfter.mfaSatisfied,
+                userVerificationSatisfiesMfa: false,
+              },
+              200,
+              response.headers
+            );
+          }
+          return jsonAuthResponse(payload, 200, response.headers);
+        } catch {
+          return response;
+        }
+      }
+
+      // Upgrade Passkey (or existing password) session assurance after TOTP / backup code verification
+      if (isTwoFactorVerify && preSession && response.status === 200) {
+        const survivingRow = authDb
+          .prepare('SELECT id FROM "ba_session" WHERE id = ? AND "userId" = ? LIMIT 1')
+          .get(preSession.session.id, preSession.user.id) as { id?: string } | undefined;
+        let targetSessionId = survivingRow?.id;
+        if (!targetSessionId) {
+          // Initial TOTP enrollment uses Better Auth replaceSession() which replaces preSession.session.id
+          const replacedRow = authDb
+            .prepare('SELECT id FROM "ba_session" WHERE "userId" = ? ORDER BY rowid DESC LIMIT 1')
+            .get(preSession.user.id) as { id?: string } | undefined;
+          targetSessionId = replacedRow?.id;
+        }
+        if (targetSessionId) {
+          upgradeSessionAssuranceAfterTwoFactor(authDb, {
+            sessionId: targetSessionId,
+            userId: preSession.user.id,
+            factorKind: subPath === '/two-factor/verify-totp' ? 'totp' : 'backup_code',
+            previousAuthMethod: preAuthMethod,
+          });
+        }
+        try {
+          const payload = (await response.json()) as Record<string, unknown>;
+          const evalAfter = targetSessionId
+            ? evaluateSessionAssurance(authDb, {
+                sessionId: targetSessionId,
+                userId: preSession.user.id,
+              })
+            : null;
+          return jsonAuthResponse(
+            {
+              ...payload,
+              authMethod: evalAfter?.authMethod ?? 'unknown',
+              mfaVerified: evalAfter?.mfaVerified ?? false,
+              mfaSatisfied: evalAfter?.mfaSatisfied ?? false,
+            },
+            200,
+            response.headers
+          );
+        } catch {
+          return response;
+        }
+      }
+
+      return response;
+    },
+  });
 
   if (enableSchedulers) {
     if (IS_PROD && !isEncryptedBackupConfigured()) {
-      logEvent('warn', 'backup_encryption_unconfigured', {
-        message:
-          'KSB_BACKUP_ENCRYPTION_KEY belum diatur; cadangan harian lokal ditulis tanpa enkripsi payload.',
-      });
+      logEvent(
+        'warn',
+        'backup_encryption_unconfigured',
+        {
+          message:
+            'KSB_BACKUP_ENCRYPTION_KEY belum diatur; cadangan harian lokal ditulis tanpa enkripsi payload.',
+        },
+        { channel: 'critical' }
+      );
     }
     startDailyBackupScheduler();
     startSheetsMirrorWorker();
@@ -204,6 +782,235 @@ export function createApp(options?: CreateAppOptions) {
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy);
   app.use(requestCorrelationMiddleware);
+
+  // Global security headers & route-level CSP/anti-clickjacking policy
+  // Mounted ahead of both Better Auth and express.json() so /api/auth/* inherits full headers.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    if (IS_PROD && isHttpsRequest(req)) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    const pathOnly = req.path || '';
+    if (
+      pathOnly.startsWith('/api/admin') ||
+      pathOnly.startsWith('/api/tech') ||
+      pathOnly.startsWith('/api/auth')
+    ) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+
+    if (
+      pathOnly === '/admin' ||
+      pathOnly.startsWith('/admin/') ||
+      pathOnly === '/api/admin' ||
+      pathOnly.startsWith('/api/admin/')
+    ) {
+      const adminCsp = IS_PROD
+        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://lh3.googleusercontent.com https://*.googleusercontent.com; connect-src 'self' https://accounts.google.com https://www.googleapis.com https://sheets.googleapis.com; frame-src https://accounts.google.com"
+        : "frame-ancestors 'none'";
+      res.setHeader('Content-Security-Policy', adminCsp);
+      res.setHeader('X-Frame-Options', 'DENY');
+    } else if (pathOnly.startsWith('/api')) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      res.setHeader('X-Frame-Options', 'DENY');
+    } else if (pathOnly === '/') {
+      if (IS_PROD) {
+        const rootCsp =
+          "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://lh3.googleusercontent.com https://*.googleusercontent.com; connect-src 'self' https://accounts.google.com https://www.googleapis.com https://sheets.googleapis.com; frame-src https://accounts.google.com";
+        res.setHeader('Content-Security-Policy', rootCsp);
+        res.setHeader('X-Frame-Options', 'DENY');
+      } else {
+        res.removeHeader('X-Frame-Options');
+      }
+    } else if (pathOnly === '/pesan') {
+      const settings = getSystemSettings();
+      const allowed = normalizeEmbedOriginsList(settings.embedAllowedOrigins);
+      const frameAncestors =
+        allowed.length > 0
+          ? `frame-ancestors 'self' ${allowed.join(' ')}`
+          : "frame-ancestors 'self'";
+      const pesanCsp = IS_PROD
+        ? `default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; ${frameAncestors}; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'`
+        : frameAncestors;
+      res.setHeader('Content-Security-Policy', pesanCsp);
+      res.removeHeader('X-Frame-Options');
+    } else if (pathOnly === '/layanan' || pathOnly === '/bio' || pathOnly === '/lacak') {
+      const publicCsp = IS_PROD
+        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'"
+        : "frame-ancestors 'self'";
+      res.setHeader('Content-Security-Policy', publicCsp);
+      if (IS_PROD) res.setHeader('X-Frame-Options', 'DENY');
+    } else if (pathOnly.startsWith('/t/')) {
+      const techCsp = IS_PROD
+        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'"
+        : "frame-ancestors 'none'";
+      res.setHeader('Content-Security-Policy', techCsp);
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
+    next();
+  });
+
+  function isBetterAuthCsrfAllowed(req: Request): boolean {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      return true;
+    }
+
+    const fetchSite = String(req.header('sec-fetch-site') ?? '')
+      .trim()
+      .toLowerCase();
+    if (fetchSite === 'cross-site') {
+      return false;
+    }
+
+    const fwdHost = trustProxy
+      ? String(req.header('x-forwarded-host') ?? '')
+          .split(',')[0]
+          .trim()
+          .toLowerCase()
+      : '';
+    const directHost = String(req.header('host') ?? '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const expectedHost = fwdHost || directHost;
+
+    const origin = req.header('origin');
+    if (origin) {
+      if (!expectedHost) return false;
+      try {
+        const parsedOrigin = new URL(origin);
+        return parsedOrigin.host.toLowerCase() === expectedHost;
+      } catch {
+        return false;
+      }
+    }
+
+    const referer = req.header('referer');
+    if (referer) {
+      if (!expectedHost) return false;
+      try {
+        const parsedRef = new URL(referer);
+        return parsedRef.host.toLowerCase() === expectedHost;
+      } catch {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  // Isolated Better Auth route mount — MUST stay before express.json() so raw request streams pass intact
+  app.all('/api/auth/*', (req: CorrelatedRequest, res: Response, next: NextFunction) => {
+    res.on('finish', () => {
+      sentinelMetrics.recordHttpOutcome(res.statusCode);
+    });
+
+    // Query/URL SQLi check before stream is consumed
+    const sqliHit = detectSqlInjectionInRequest(req);
+    if (sqliHit.detected) {
+      try {
+        recordSecurityAlert({
+          category: 'sql_injection',
+          severity: 'HIGH',
+          actorIp: getClientIp(req),
+          path: req.path,
+          summary: `Percobaan SQL injection (${sqliHit.patternName}) diblokir pada ${req.method} ${req.path}.`,
+          evidence: {
+            patternName: sqliHit.patternName,
+            fieldPath: sqliHit.fieldPath,
+            requestId: req.requestId,
+          },
+          blocked: true,
+          db: resolveSentinelDb(),
+        });
+      } catch {
+        // non-fatal
+      }
+      res.status(400).json({
+        error: 'Permintaan ditolak oleh filter keamanan input.',
+        requestId: req.requestId,
+      });
+      return;
+    }
+
+    // Hard-block public self-registration endpoints
+    const subPath = req.path.slice('/api/auth'.length).toLowerCase();
+    if (subPath === '/sign-up' || subPath.startsWith('/sign-up/')) {
+      try {
+        recordSecurityAlert({
+          category: 'unauthorized_access',
+          severity: 'MEDIUM',
+          actorIp: getClientIp(req),
+          path: req.path,
+          summary: `Percobaan akses endpoint pendaftaran publik ${req.path} diblokir (403).`,
+          evidence: { method: req.method, path: req.path },
+          blocked: true,
+          db: resolveSentinelDb(),
+        });
+      } catch {
+        // non-fatal
+      }
+      res.status(403).json({
+        error: 'Pendaftaran akun publik dinonaktifkan.',
+        requestId: req.requestId,
+      });
+      return;
+    }
+
+    // CSRF same-origin / Fetch Metadata validation on mutating Better Auth requests
+    if (!isBetterAuthCsrfAllowed(req)) {
+      try {
+        recordSecurityAlert({
+          category: 'csrf_session_abuse',
+          severity: 'HIGH',
+          actorIp: getClientIp(req),
+          path: req.originalUrl || req.path,
+          summary: `Validasi asal sesi (CSRF/Origin) gagal pada ${req.method} ${req.originalUrl || req.path}.`,
+          evidence: {
+            method: req.method,
+            origin: req.header('origin') ?? null,
+            referer: req.header('referer') ?? null,
+            secFetchSite: req.header('sec-fetch-site') ?? null,
+          },
+          blocked: true,
+          db: resolveSentinelDb(),
+        });
+      } catch {
+        // non-fatal
+      }
+      res.status(403).json({
+        error: 'Permintaan ditolak karena validasi asal sesi tidak sesuai.',
+        requestId: req.requestId,
+      });
+      return;
+    }
+
+    // Normalize trusted client IP header and prevent forwarding-header spoofing when trustProxy is disabled
+    req.headers[BETTER_AUTH_CLIENT_IP_HEADER] = getClientIp(req);
+    if (!trustProxy) {
+      delete req.headers['x-forwarded-for'];
+      delete req.headers['x-forwarded-host'];
+      delete req.headers['x-forwarded-proto'];
+    }
+
+    // Fail-closed 503 if Better Auth tables (migration 015) have not been applied to this DB
+    if (!hasBetterAuthTables(getDb())) {
+      res.status(503).json({
+        error: 'Layanan autentikasi hibrid belum diaktifkan pada basis data ini.',
+        requestId: req.requestId,
+      });
+      return;
+    }
+
+    void betterAuthNodeHandler(req, res).catch((err) => {
+      next(err);
+    });
+  });
+
   app.use(express.json({ limit: '3mb' }));
 
   const adminLoginLockouts = new AuthLockoutLimiter({
@@ -274,9 +1081,9 @@ export function createApp(options?: CreateAppOptions) {
     }).catch(() => undefined);
   });
 
-  // KSB Sentinel HTTP metrics & SQLi probe inspection middleware
+  // KSB Sentinel HTTP metrics & SQLi probe inspection middleware (for JSON/API routes after express.json)
   app.use((req: CorrelatedRequest, res: Response, next: NextFunction) => {
-    if (req.path.startsWith('/api')) {
+    if (req.path.startsWith('/api') && !req.path.startsWith('/api/auth')) {
       res.on('finish', () => {
         sentinelMetrics.recordHttpOutcome(res.statusCode);
       });
@@ -284,6 +1091,7 @@ export function createApp(options?: CreateAppOptions) {
 
     if (
       req.path.startsWith('/api') &&
+      !req.path.startsWith('/api/auth') &&
       !req.path.endsWith('/media') &&
       req.path !== '/api/public/telemetry/client-error'
     ) {
@@ -324,71 +1132,6 @@ export function createApp(options?: CreateAppOptions) {
         });
         return;
       }
-    }
-    next();
-  });
-
-  // Global security headers & route-level CSP/anti-clickjacking policy
-  app.use((req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
-    if (IS_PROD && isHttpsRequest(req)) {
-      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    }
-
-    const pathOnly = req.path || '';
-    if (pathOnly.startsWith('/api/admin') || pathOnly.startsWith('/api/tech')) {
-      res.setHeader('Cache-Control', 'no-store');
-    }
-
-    if (
-      pathOnly === '/admin' ||
-      pathOnly.startsWith('/admin/') ||
-      pathOnly === '/api/admin' ||
-      pathOnly.startsWith('/api/admin/')
-    ) {
-      const adminCsp = IS_PROD
-        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://lh3.googleusercontent.com https://*.googleusercontent.com; connect-src 'self' https://accounts.google.com https://www.googleapis.com https://sheets.googleapis.com; frame-src https://accounts.google.com"
-        : "frame-ancestors 'none'";
-      res.setHeader('Content-Security-Policy', adminCsp);
-      res.setHeader('X-Frame-Options', 'DENY');
-    } else if (pathOnly.startsWith('/api')) {
-      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
-      res.setHeader('X-Frame-Options', 'DENY');
-    } else if (pathOnly === '/') {
-      if (IS_PROD) {
-        const rootCsp =
-          "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://lh3.googleusercontent.com https://*.googleusercontent.com; connect-src 'self' https://accounts.google.com https://www.googleapis.com https://sheets.googleapis.com; frame-src https://accounts.google.com";
-        res.setHeader('Content-Security-Policy', rootCsp);
-        res.setHeader('X-Frame-Options', 'DENY');
-      } else {
-        res.removeHeader('X-Frame-Options');
-      }
-    } else if (pathOnly === '/pesan') {
-      const settings = getSystemSettings();
-      const allowed = normalizeEmbedOriginsList(settings.embedAllowedOrigins);
-      const frameAncestors =
-        allowed.length > 0
-          ? `frame-ancestors 'self' ${allowed.join(' ')}`
-          : "frame-ancestors 'self'";
-      const pesanCsp = IS_PROD
-        ? `default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; ${frameAncestors}; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'`
-        : frameAncestors;
-      res.setHeader('Content-Security-Policy', pesanCsp);
-      res.removeHeader('X-Frame-Options');
-    } else if (pathOnly === '/layanan' || pathOnly === '/bio' || pathOnly === '/lacak') {
-      const publicCsp = IS_PROD
-        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'"
-        : "frame-ancestors 'self'";
-      res.setHeader('Content-Security-Policy', publicCsp);
-      if (IS_PROD) res.setHeader('X-Frame-Options', 'DENY');
-    } else if (pathOnly.startsWith('/t/')) {
-      const techCsp = IS_PROD
-        ? "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'"
-        : "frame-ancestors 'none'";
-      res.setHeader('Content-Security-Policy', techCsp);
-      res.setHeader('X-Frame-Options', 'DENY');
     }
     next();
   });
@@ -2935,11 +3678,16 @@ app.use((err: unknown, req: CorrelatedRequest, res: Response, _next: NextFunctio
     'body' in err;
 
   if (isSyntaxJson) {
-    logEvent('warn', 'malformed_json_payload', {
-      requestId: req.requestId,
-      method: req.method,
-      path: req.path,
-    });
+    logEvent(
+      'warn',
+      'malformed_json_payload',
+      {
+        requestId: req.requestId,
+        method: req.method,
+        path: req.path,
+      },
+      { channel: 'request' }
+    );
     res.status(400).json({
       error: 'Payload JSON tidak valid.',
       requestId: req.requestId,
@@ -2956,7 +3704,10 @@ app.use((err: unknown, req: CorrelatedRequest, res: Response, _next: NextFunctio
   }
 
   const rawMessage = err instanceof Error ? err.message : 'Internal server error';
-  const secretExposure = detectSecretExposure(rawMessage);
+  const rawStack = err instanceof Error && typeof err.stack === 'string' ? err.stack : '';
+  const secretExposure = detectSecretExposure(
+    rawStack ? `${rawMessage}\n${rawStack}` : rawMessage
+  );
   if (secretExposure.exposed) {
     try {
       recordSecurityAlert({
@@ -2975,19 +3726,26 @@ app.use((err: unknown, req: CorrelatedRequest, res: Response, _next: NextFunctio
   }
 
   const safeLogMessage = sanitizeTelemetryString(rawMessage, 400);
-  logEvent('error', 'unhandled_express_error', {
-    requestId: req.requestId,
-    method: req.method,
-    path: req.path,
-    message: safeLogMessage,
-  });
+  const safeStackSummary = rawStack ? sanitizeTelemetryString(rawStack, 1500) : null;
+  logEvent(
+    'error',
+    'unhandled_express_error',
+    {
+      requestId: req.requestId,
+      method: req.method,
+      path: req.path,
+      message: safeLogMessage,
+      error: err,
+    },
+    { channel: 'critical' }
+  );
 
   void reportAndHandleIncident({
     sourceLayer: 'backend_express',
     affectedModule: req.path || '/api',
     errorCode: 'EXPRESS_500',
     errorMessage: safeLogMessage,
-    stackSummary: err instanceof Error ? err.stack : null,
+    stackSummary: safeStackSummary,
     requestedSeverity: secretExposure.exposed ? 'CRITICAL' : 'HIGH',
     requestId: req.requestId,
     useGemini: false,
@@ -3000,6 +3758,17 @@ app.use((err: unknown, req: CorrelatedRequest, res: Response, _next: NextFunctio
   });
 });
 
+  app.locals.closeSseStreams = () => {
+    for (const sseRes of sseClients) {
+      try {
+        sseRes.end();
+      } catch {
+        // ignore closed stream
+      }
+    }
+    sseClients.clear();
+  };
+
   return app;
 }
 
@@ -3009,13 +3778,19 @@ app.use((err: unknown, req: CorrelatedRequest, res: Response, _next: NextFunctio
 export async function startServer() {
   const IS_PROD = process.env.NODE_ENV === 'production';
   const app = createApp({ enableSchedulers: true, isProd: IS_PROD });
+  let viteDevServer: { close(): Promise<void> } | null = null;
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ...(hmrDisabled ? { hmr: false, ws: false } : {}),
+      },
       appType: 'custom',
     });
+    viteDevServer = vite;
     app.use(vite.middlewares);
 
     const serveDevHtml =
@@ -3072,6 +3847,14 @@ export async function startServer() {
     stopDailyBackupScheduler();
     stopSheetsMirrorWorker();
 
+    if (typeof app.locals.closeSseStreams === 'function') {
+      app.locals.closeSseStreams();
+    }
+
+    if (viteDevServer) {
+      void viteDevServer.close().catch(() => undefined);
+    }
+
     server.close(() => {
       closeDb();
       logEvent('info', 'server_shutdown_complete', { signal });
@@ -3094,9 +3877,14 @@ export async function startServer() {
 
 if (process.env.VITEST !== 'true' && process.env.KSB_DISABLE_AUTOSTART !== '1') {
   startServer().catch((err) => {
-    logEvent('error', 'server_startup_failed', {
-      message: err instanceof Error ? err.message : String(err),
-    });
+    logEvent(
+      'error',
+      'server_startup_failed',
+      {
+        error: err,
+      },
+      { channel: 'critical' }
+    );
     process.exit(1);
   });
 }

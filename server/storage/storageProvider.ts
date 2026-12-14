@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { resolveStorageProviderMode } from '../security/startupConfig.ts';
 
 export type AllowedMediaMime = 'image/jpeg' | 'image/png' | 'image/webp';
 export type MediaBucket = 'before' | 'after' | 'document';
@@ -560,10 +561,11 @@ function mapMediaRow(row: RawOrderMediaRow): StoredMediaMetadata {
   };
 }
 
-export function resolveActiveStorageProvider(dataDir: string): StorageProvider {
-  const mode = String(process.env.KSB_STORAGE_PROVIDER ?? 'local')
-    .trim()
-    .toLowerCase();
+export function resolveActiveStorageProvider(
+  dataDir: string,
+  isProd = process.env.NODE_ENV === 'production'
+): StorageProvider {
+  const mode = resolveStorageProviderMode(isProd, process.env.KSB_STORAGE_PROVIDER);
   if (mode === 'gcs') {
     return new GoogleCloudStorageProvider();
   }

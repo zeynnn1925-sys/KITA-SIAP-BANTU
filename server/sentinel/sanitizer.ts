@@ -1,47 +1,8 @@
-import { redactSensitive } from '../security/logger.ts';
-
-const SECRET_VALUE_PATTERNS: { name: string; regex: RegExp; replacement: string }[] = [
-  {
-    name: 'google_api_key',
-    regex: /\bAIza[0-9A-Za-z_-]{20,}\b/g,
-    replacement: '[REDACTED_GOOGLE_KEY]',
-  },
-  {
-    name: 'openai_or_stripe_key',
-    regex: /\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)[_-]?[0-9A-Za-z_-]{12,}\b/g,
-    replacement: '[REDACTED_SECRET_KEY]',
-  },
-  {
-    name: 'connection_uri_credentials',
-    regex: /\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^:\s/@]+:[^@\s/@]+@/gi,
-    replacement: '[REDACTED_DB_URI]@',
-  },
-  {
-    name: 'github_token',
-    regex: /\b(?:ghp|gho|ghu|ghs|github_pat)_[0-9A-Za-z_]{16,}\b/g,
-    replacement: '[REDACTED_GH_TOKEN]',
-  },
-  {
-    name: 'private_key_pem',
-    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-    replacement: '[REDACTED_PRIVATE_KEY]',
-  },
-  {
-    name: 'bearer_token',
-    regex: /\bBearer\s+[A-Za-z0-9._~+/-]{10,}=*/gi,
-    replacement: 'Bearer [REDACTED_TOKEN]',
-  },
-  {
-    name: 'cookie_or_session_param',
-    regex: /(ksb_admin_session|session_token|access_token|refresh_token|id_token|x-ksb-webhook-secret|x-ksb-bootstrap-token|x-tech-token)=([^;\s&]+)/gi,
-    replacement: '$1=[REDACTED]',
-  },
-  {
-    name: 'kv_secret_assignment',
-    regex: /\b(passcode|password|secret|apiKey|api_key|privateKey|token)\s*[:=]\s*["']?([^"',\s}{]+)["']?/gi,
-    replacement: '$1=[REDACTED]',
-  },
-];
+import {
+  detectSecretsInString,
+  redactSecretsInString,
+  redactSensitiveValue,
+} from '../security/redaction.ts';
 
 const PII_PATTERNS: { regex: RegExp; replacement: string }[] = [
   {
@@ -82,66 +43,15 @@ export function detectSecretExposure(rawText: string): {
   exposed: boolean;
   matchedTypes: string[];
 } {
-  const text = String(rawText ?? '');
-  if (!text) return { exposed: false, matchedTypes: [] };
-  const matchedTypes: string[] = [];
-
-  for (const pat of SECRET_VALUE_PATTERNS) {
-    pat.regex.lastIndex = 0;
-    if (pat.regex.test(text)) {
-      matchedTypes.push(pat.name);
-    }
-    pat.regex.lastIndex = 0;
-  }
-
-  const runtimeSecrets = [
-    process.env.KSB_SESSION_SECRET,
-    process.env.KSB_ADMIN_PASSCODE,
-    process.env.KSB_BACKUP_ENCRYPTION_KEY,
-    process.env.KSB_WEBHOOK_SECRET,
-    process.env.GEMINI_API_KEY,
-  ]
-    .map((v) => String(v ?? '').trim())
-    .filter((v) => v.length >= 8);
-
-  for (const secretVal of runtimeSecrets) {
-    if (text.includes(secretVal)) {
-      matchedTypes.push('runtime_env_secret');
-      break;
-    }
-  }
-
-  return {
-    exposed: matchedTypes.length > 0,
-    matchedTypes: Array.from(new Set(matchedTypes)),
-  };
+  return detectSecretsInString(rawText);
 }
 
 export function sanitizeTelemetryString(raw: unknown, maxLen = 800): string {
-  let out = String(raw ?? '');
-  if (!out) return '';
+  const initial = String(raw ?? '');
+  if (!initial) return '';
 
-  for (const pat of SECRET_VALUE_PATTERNS) {
-    pat.regex.lastIndex = 0;
-    out = out.replace(pat.regex, pat.replacement);
-    pat.regex.lastIndex = 0;
-  }
-
-  const runtimeSecrets = [
-    process.env.KSB_SESSION_SECRET,
-    process.env.KSB_ADMIN_PASSCODE,
-    process.env.KSB_BACKUP_ENCRYPTION_KEY,
-    process.env.KSB_WEBHOOK_SECRET,
-    process.env.GEMINI_API_KEY,
-  ]
-    .map((v) => String(v ?? '').trim())
-    .filter((v) => v.length >= 8);
-
-  for (const secretVal of runtimeSecrets) {
-    if (out.includes(secretVal)) {
-      out = out.split(secretVal).join('[REDACTED_ENV_SECRET]');
-    }
-  }
+  // Always redact secrets BEFORE any truncation so partial trailing secrets cannot leak
+  let out = redactSecretsInString(initial);
 
   for (const pii of PII_PATTERNS) {
     pii.regex.lastIndex = 0;
@@ -161,11 +71,11 @@ export function sanitizeEvidenceObject(
   input: unknown,
   depth = 0
 ): Record<string, unknown> {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+  if (input === null || input === undefined || typeof input !== 'object') {
     return { value: sanitizeTelemetryString(input) };
   }
 
-  const baseRedacted = redactSensitive(input) as Record<string, unknown>;
+  const baseRedacted = redactSensitiveValue(input);
   const sanitizeVal = (v: unknown, d: number): unknown => {
     if (d > 5) return '[TRUNCATED]';
     if (v === null || v === undefined) return v;
@@ -179,7 +89,13 @@ export function sanitizeEvidenceObject(
     return rec;
   };
 
-  return sanitizeVal(baseRedacted, depth) as Record<string, unknown>;
+  if (Array.isArray(baseRedacted)) {
+    return { value: sanitizeVal(baseRedacted, depth) };
+  }
+  const normalized = sanitizeVal(baseRedacted, depth);
+  return normalized && typeof normalized === 'object' && !Array.isArray(normalized)
+    ? (normalized as Record<string, unknown>)
+    : { value: sanitizeTelemetryString(normalized) };
 }
 
 export function inspectAndNeutralizePromptInjection(raw: string): {

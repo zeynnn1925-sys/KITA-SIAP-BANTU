@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../server.ts';
 import { buildBackupPayload } from '../../server/db/backup.ts';
 import { getDb } from '../../server/db/database.ts';
+import { addDaysToDateISO, getJakartaTodayISO } from '../../server/utils/time.ts';
 import { setupIsolatedTestEnv, type IsolatedTestEnv } from '../helpers/testEnv.ts';
 
 describe('SEC-03 & DB-02 Integration: Technician Token Revocation, No GET Auto-Minting & Backup Scrubbing', () => {
@@ -12,6 +13,8 @@ describe('SEC-03 & DB-02 Integration: Technician Token Revocation, No GET Auto-M
     envHandle = setupIsolatedTestEnv();
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'AdminPasscode#2026';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
   });
 
   afterEach(() => {
@@ -51,7 +54,7 @@ describe('SEC-03 & DB-02 Integration: Technician Token Revocation, No GET Auto-M
       .post('/api/admin/orders')
       .set('X-Requested-With', 'KSB-CRM')
       .send({
-        date: '2026-12-20',
+        date: addDaysToDateISO(getJakartaTodayISO(), 2),
         time: '10:00',
         customerName: 'Siti Pelanggan',
         customerPhone: '081299998888',

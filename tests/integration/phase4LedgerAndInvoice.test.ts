@@ -21,6 +21,8 @@ describe('Phase 4 Batch 1: Payment Ledger HTTP Integration, Reconciliation & Ato
     envHandle = setupIsolatedTestEnv();
     process.env.KSB_SESSION_SECRET = 'prod-session-secret-0123456789abcdef';
     process.env.KSB_ADMIN_PASSCODE = 'AdminPasscode#2026';
+    process.env.BETTER_AUTH_SECRET = 'prod-better-auth-secret-0123456789abcdef';
+    process.env.BETTER_AUTH_URL = 'https://admin.kitasiapbantu.id';
     runCheckedMigrations(getDb(), buildPhase3SqliteMigrations());
   });
 
