@@ -1,6 +1,6 @@
 # ENVIRONMENT SECURITY AUDIT — KITA SIAP BANTU
 
-Audit keamanan read-only atas seluruh konfigurasi environment variables sebelum memasuki **Stage C**, berbasis pemeriksaan source code aktual (`server.ts`, `server/auth/*`, `server/security/*`, `server/sentinel/*`, `server/db/*`, `server/storage/*`, `src/lib/*`, `deploy/*`, `.env.example`, `.gitignore`, `.dockerignore`, dan `.github/workflows/*`).
+Audit keamanan atas konfigurasi environment variables berbasis pemeriksaan source code aktual (`server.ts`, `server/auth/*`, `server/security/*`, `server/sentinel/*`, `server/db/*`, `server/storage/*`, `src/lib/*`, `deploy/*`, `.env.example`, `.gitignore`, `.dockerignore`, dan `.github/workflows/*`). **Direkonsiliasi pasca-Phase B, C, dan D1 (2026-12-14).**
 
 ---
 
@@ -8,42 +8,36 @@ Audit keamanan read-only atas seluruh konfigurasi environment variables sebelum 
 
 | Kontrol Keamanan | Status Audit | Bukti Implementasi Kode Aktual |
 | :--- | :--- | :--- |
-| **1. Tidak ada secret dengan prefix `VITE_`** | **PASS** | Satu-satunya variabel `VITE_*` di seluruh repositori (`grep -rn VITE_`) adalah `VITE_GOOGLE_OAUTH_CLIENT_ID` (`src/lib/googleAuth.ts:59`), yang merupakan OAuth 2.0 Web Client ID publik untuk Google Identity Services (tanpa Client Secret). |
+| **1. Tidak ada secret dengan prefix `VITE_`** | **PASS** | Satu-satunya variabel `VITE_*` di seluruh repositori (`grep -rn VITE_`) adalah `VITE_GOOGLE_OAUTH_CLIENT_ID` (`src/lib/googleAuth.ts`), yang merupakan OAuth 2.0 Web Client ID publik untuk Google Identity Services (tanpa Client Secret). |
 | **2. Tidak ada secret production hardcoded di source code** | **PASS** | Tidak ditemukan kunci API pribadi, password produksi, atau secret JWT/session tertanam di `server/` maupun `src/`. `firebase-applet-config.json` hanya memuat konfigurasi web Firebase/GIS publik (non-secret). |
-| **3. Tidak ada fallback secret lemah di production** | **PASS** | Saat `NODE_ENV=production`:<br>• `assertProductionSecurityConfig()` (`startupConfig.ts:33-81`) melempar error fatal bila `KSB_SESSION_SECRET < 32` atau admin bootstrap tidak terkonfigurasi.<br>• `validateBetterAuthSecurityConfig()` & `resolveBetterAuthSecret()` (`betterAuth.ts:54-116`) melempar error fatal bila `BETTER_AUTH_SECRET` & `KSB_SESSION_SECRET` tidak memenuhi minimal 32 karakter.<br>• Kunci acak in-memory (`ephemeralDevAuthSecret` di `betterAuth.ts:92-94`) dan fallback non-prod di `auth.ts:62-77` hanya diizinkan saat `!isProd`. |
-| **4. Pemisahan tegas development vs production** | **PASS** | • Cookie Better Auth di production memakai `httpOnly: true`, `sameSite: 'strict'`, `secure: true` (`betterAuth.ts:264-272`).<br>• Trusted origins wildcard (`localhost:*`) & AI Studio dev origin hanya ditambahkan saat `!isProd` (`betterAuth.ts:163-173`).<br>• HTTP non-TLS untuk `BETTER_AUTH_URL` non-localhost ditolak di production (`betterAuth.ts:125-131`).<br>• Database live preview `/app/applet/3000/` dilindungi dari migrasi Phase 4 & 5X via `isProtectedLivePreviewPath()` (`migrationEngine.ts:37-58`). |
-| **5. Tidak ada kredensial masuk ke Git / Docker Image** | **PASS** | • `.gitignore:7-14` mengecualikan `.env*` (kecuali `!.env.example`), `data/`, `3000/`, `*.sqlite*`, dan `backups/`.<br>• `.dockerignore:8-15` mengecualikan `3000`, `data`, `*.sqlite*`, `.env`, `.env.*` (kecuali `!.env.example`).<br>• `.github/workflows/docker-ci.yml` memverifikasi bahwa `/app` di image Docker bebas `.env` maupun `.sqlite*`. |
-| **6. Integrasi Google OAuth / Sheets eksisting utuh** | **PASS** | • `src/lib/googleAuth.ts` (GIS client-side token di memori, scope `drive.metadata.readonly` & `spreadsheets`) dan `server/integrations/googleSheetsMirror.ts` (`GOOGLE_SERVICE_ACCOUNT_JSON`, `KSB_SHEETS_SPREADSHEET_ID`, `KSB_SHEETS_TAB_NAME`) tidak diubah dan seluruh tes terkait tetap lulus. |
+| **3. Tidak ada fallback secret lemah di production** | **PASS** | Saat `NODE_ENV=production`:<br>• `assertProductionSecurityConfig()` (`startupConfig.ts:124-178`) melempar error fatal bila `KSB_SESSION_SECRET < 32` atau admin bootstrap tidak terkonfigurasi.<br>• `validateBetterAuthSecurityConfig()` & `resolveBetterAuthSecret()` (`betterAuth.ts:331-365, 500-521`) melempar error fatal bila `BETTER_AUTH_SECRET < 32` karakter atau bernilai sama dengan `KSB_SESSION_SECRET` (**independen, tanpa fallback HMAC**).<br>• Kunci acak in-memory (`ephemeralDevAuthSecret` di `betterAuth.ts:361-364`) hanya diizinkan saat `!isProd`. |
+| **4. Pemisahan tegas development vs production** | **PASS** | • `resolveRequestLogLevelConfig()` & `resolveStorageProviderMode()` (`startupConfig.ts:61-112`) **fail-closed** di production bila bernilai tidak valid.<br>• `BETTER_AUTH_URL` wajib HTTPS non-lokal di production (`betterAuth.ts:367-389`), `PUBLIC_APP_URL` ditolak di production, dan tidak ada bypass `VITEST` pada `isProd: true`.<br>• Trusted origins wildcard (`localhost:*`) & AI Studio dev origin hanya ditambahkan saat `!isProd` (`betterAuth.ts:448-455`).<br>• Database live preview `/app/applet/3000/` dilindungi dari migrasi Phase 4 & 5X via `isProtectedLivePreviewPath()` (`migrationEngine.ts`). |
+| **5. Tidak ada kredensial masuk ke Git / Docker Image** | **PASS** | • `.gitignore` mengecualikan `.env*` (kecuali `!.env.example`), `data/`, `3000/`, `*.sqlite*`, dan `backups/`.<br>• `.dockerignore` mengecualikan `3000`, `data`, `*.sqlite*`, `.env`, `.env.*` (kecuali `!.env.example`).<br>• `.github/workflows/docker-ci.yml` memverifikasi bahwa `/app` di image Docker bebas `.env` maupun `.sqlite*`. |
+| **6. Integrasi Google OAuth / Sheets eksisting utuh** | **PASS** | • `src/lib/googleAuth.ts` (GIS client-side token di memori, scope `drive.metadata.readonly` & `spreadsheets`) dan `server/integrations/googleSheetsMirror.ts` (`GOOGLE_SERVICE_ACCOUNT_JSON`, `KSB_SHEETS_SPREADSHEET_ID`, `KSB_SHEETS_TAB_NAME`) utuh dan terverifikasi lulus tes. |
 
 ---
 
 ## 2. Audit Perlindungan Secret di Logging & Telemetry
 
-1. **Redaksi Berbasis Kunci (`server/security/logger.ts:20-45`)**:
-   - `SENSITIVE_KEY_PATTERN` secara rekursif mengganti nilai property dengan `'[REDACTED]'` untuk kunci yang cocok dengan:
-     `/(passcode|password|token|secret|authorization|cookie|private_key|service_account|credential)/i`
-   - Mencakup `BETTER_AUTH_SECRET`, `KSB_SESSION_SECRET`, `KSB_BACKUP_ENCRYPTION_KEY` (tidak pernah dikirim ke `logEvent` maupun `http_request`), `secret`, `backupCodes`, `token`, `credential`, `password`.
-2. **Sanitasi & Deteksi Paparan Secret di Sentinel (`server/sentinel/sanitizer.ts:3-44, 97-145`)**:
-   - `SECRET_VALUE_PATTERNS` mendeteksi & menyensor pola `postgresql://user:pass@` (`connection_uri_credentials`, sehingga kebocoran string `DATABASE_URL` tersensor), `Bearer ...`, `ksb_admin_session=...`, private key PEM, dan `secret=...`.
-   - `runtimeSecrets` (`sanitizer.ts:97-105, 130-138`) memindai kecocokan literal runtime untuk:
-     `KSB_SESSION_SECRET`, `KSB_ADMIN_PASSCODE`, `KSB_BACKUP_ENCRYPTION_KEY`, `KSB_WEBHOOK_SECRET`, dan `GEMINI_API_KEY`.
-   - **Temuan Audit Minor (Rekomendasi Non-Blocking Pra-Stage C/Prod)**: `BETTER_AUTH_SECRET`, `KSB_ADMIN_BOOTSTRAP_TOKEN`, `GOOGLE_SERVICE_ACCOUNT_JSON`, dan `DATABASE_URL` belum masuk ke array `runtimeSecrets` pada `sanitizer.ts`. Meskipun `logger.ts` sudah menyensor berdasarkan nama kunci dan `sanitizer.ts` sudah menyensor pola URI DB/PEM, menambahkan variabel-variabel rahasia tersebut ke `runtimeSecrets` di fase hardening berikutnya akan memberi pertahanan berlapis jika nilai mentahnya pernah muncul dalam pesan error pihak ketiga.
+1. **Redaksi Terpusat di `server/security/redaction.ts` (`Phase C & D1`)**:
+   - `SENSITIVE_KEY_PATTERN` (`redaction.ts:1-2`) secara non-mutatif menyanitasi kunci sensitif termasuk `backupCodes`, `recoveryCode`, `totp`, `otpauth`, `otp`, `passcode`, `password`, `authorization`, `cookie`, `ksb_admin_session`, `ksb_ba.*`, `token`, `secret`, `private_key`, `service_account`, `credential`, `encryption_keys`, `database_url`, dan header/token teknis.
+   - `EXPLICIT_SENSITIVE_ENV_KEYS` (`redaction.ts:4-22`) & `DISCOVERED_SENSITIVE_ENV_KEY_SUFFIX` (`redaction.ts:24-25`) mendeteksi dan menyanitasi nilai literal runtime untuk `KSB_SESSION_SECRET`, `KSB_ADMIN_PASSCODE`, `KSB_ADMIN_BOOTSTRAP_TOKEN`, `KSB_BACKUP_ENCRYPTION_KEY`, `KSB_BACKUP_ENCRYPTION_KEYS`, `KSB_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_SECRETS`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `KSB_GCS_CREDENTIALS_JSON`, `DATABASE_URL`, token/webhook Sentinel, serta `GOOGLE_CLIENT_SECRET`/`OAUTH_CLIENT_SECRET`.
+   - `SECRET_VALUE_PATTERNS` (`redaction.ts:33-133`) menyanitasi pola nilai URI kredensial DB (`postgresql://...`), `Bearer`/`Basic`, cookie/session param, query string credential, PEM private key, `otpauth://`, webhook URL, dan pasangan key-value berkuotasi maupun tak berkuotasi, termasuk sanitasi `Error.message` / `Error.stack`.
+2. **Logger Terstruktur & Kanal Telemetry (`server/security/logger.ts`)**:
+   - `logEvent()` (`logger.ts:65-109`) menggunakan `redactSensitiveValue()` dan memisahkan kanal `request | lifecycle | security | critical`. Telemetry `security` dan `critical` (termasuk `sentinel_security_alert`, `security_audit_event`, `server_startup_failed`, `backup_encryption_unconfigured`, `daily_backup_failed`) tetap tercatat meskipun `KSB_REQUEST_LOG_LEVEL="silent"`.
+3. **Sanitasi & Guard Sentinel (`server/sentinel/sanitizer.ts`)**:
+   - Mendelegasikan deteksi & redaksi secret ke `server/security/redaction.ts`, lalu masking PII (nomor HP / email) dan deteksi/netralisasi prompt injection sebelum persistensi maupun pengiriman payload ke AI/notifikasi.
 
 ---
 
-## 3. Temuan Risiko Konfigurasi & Rekomendasi Perbaikan Sebelum Stage C
+## 3. Status Temuan & Sisa Pekerjaan Pra-Stage C / Phase D3
 
-1. **Inkonsistensi Fallback URL (`PUBLIC_APP_URL` vs `PUBLIC_BASE_URL`)**:
-   - `server/auth/betterAuth.ts:138` membaca fallback `process.env.PUBLIC_APP_URL`, sedangkan `.env.example:40-42`, `deploy/cloudrun.service.yaml:45-46`, dan `server/db/repository.ts:627` menggunakan `PUBLIC_BASE_URL`.
-   - **Mitigasi Operasional**: Selalu isi **`BETTER_AUTH_URL` secara eksplisit** pada environment Staging & Production agar tidak bergantung pada fallback sekunder maupun jatuh ke `http://localhost:8080`.
-2. **`BETTER_AUTH_RP_ID` Tanpa Validasi Format Hostname**:
-   - `resolvePasskeyRpId()` (`betterAuth.ts:187-194`) melakukan `.trim()` langsung tanpa menolak protokol (`https://`) atau nomor port (`:3000`). Jika operator keliru mengisi URL penuh ke `BETTER_AUTH_RP_ID`, seluruh upacara registrasi/login Passkey akan gagal.
-3. **Kesesuaian `BETTER_AUTH_SECRET` dengan Enkripsi 2FA Eksisting**:
-   - Better Auth men-encrypt `ba_two_factor.secret` menggunakan kunci dari `BETTER_AUTH_SECRET` (atau fallback HMAC `KSB_SESSION_SECRET`). Mengubah nilai `BETTER_AUTH_SECRET` setelah akun admin mengaktifkan TOTP akan membuat secret TOTP lama tidak dapat didekripsi tanpa prosedur migrasi/rotasi kunci.
-4. **Kesiapan Template Cloud Run (`deploy/cloudrun.service.yaml`)**:
-   - Saat ini `deploy/cloudrun.service.yaml` mereferensikan `DATABASE_URL` (secret `ksb-cloudsql-database-url`) dan belum mencantumkan `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `BETTER_AUTH_TRUSTED_ORIGINS`, maupun `BETTER_AUTH_RP_ID`. Template ini harus diselaraskan saat provisioning Cloud SQL & Stage C/D dijalankan (dengan tetap menjaga `BETTER_AUTH_SECRET` bersumber dari Google Secret Manager).
-5. **Ketergantungan `.env` Lokal (`dotenv`)**:
-   - `dotenv` terdaftar di `package.json:24` tetapi tidak di-import di `server.ts`. Saat menjalankan server secara lokal di luar Vitest/shell yang menginjeksi env, env vars harus diekspor oleh shell/runtime (`env` / Cloud Run / Docker `--env-file`) agar terbaca oleh `process.env`.
+1. **`[RESOLVED — Phase B]` Ketergantungan & Fallback Secret Better Auth**: `BETTER_AUTH_SECRET` kini wajib independen (`>= 32` karakter dan `!== KSB_SESSION_SECRET`) di production. *(Catatan operasional tetap berlaku: jangan rotasi secret secara mendadak bila tabel `ba_two_factor` sudah menyimpan secret TOTP terenkripsi tanpa skrip migrasi).*
+2. **`[RESOLVED — Phase B]` Inkonsistensi `PUBLIC_APP_URL` & Validasi `BETTER_AUTH_RP_ID`**: `PUBLIC_APP_URL` kini **ditolak fatal di production** dan memicu warning `deprecated_public_app_url` di non-prod; `BETTER_AUTH_RP_ID` sudah divalidasi ketat via `validatePasskeyRpIdCandidate()` (RFC 1123 hostname, anti-IP, anti-PSL seperti `run.app`/`co.id`, dan konsistensi dengan `BETTER_AUTH_URL` + `BETTER_AUTH_TRUSTED_ORIGINS`).
+3. **`[RESOLVED — Phase C & D1]` Kelengkapan Redaksi & Observabilitas `silent`**: `BETTER_AUTH_SECRET`, `BETTER_AUTH_SECRETS`, `KSB_BACKUP_ENCRYPTION_KEYS`, `DATABASE_URL`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `KSB_ADMIN_BOOTSTRAP_TOKEN`, error stack/non-enumerable properties, dan kanal kritikal sudah tercakup dan terverifikasi unit test.
+4. **`[OPEN — Pra-Stage C Deployment]` Penyelarasan `deploy/cloudrun.service.yaml`**: Template Cloud Run belum mencantumkan `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `BETTER_AUTH_TRUSTED_ORIGINS`, maupun `BETTER_AUTH_RP_ID`, dan masih mereferensikan `DATABASE_URL` (`ksb-cloudsql-database-url`) sebelum provisioning Cloud SQL & driver `pg` (Jalur A Fase 1–3).
+5. **`[OPEN — Phase D3 Backlog]` Backup Envelope v2 & Keyring (`KSB_BACKUP_ENCRYPTION_KEYS`)**: Sanitasi env var keyring sudah aktif di `redaction.ts`, namun implementasi parser keyring & format envelope `ksb-backup-enc-v2` / `ksb-sqlite-enc-v2` di `server/db/backup.ts` masih menunggu tahap implementasi lanjutan (lihat arsip desain di `docs/ENGINEERING_HISTORY.md`).
+6. **`[CATATAN OPERASIONAL]` Ketergantungan `.env` Lokal (`dotenv`)**: `dotenv` terpasang di `package.json:24` tetapi tidak di-import di `server.ts`. Env vars harus disuntikkan via shell / Docker `--env-file` / Secret Manager Cloud Run.
 
 ---
 

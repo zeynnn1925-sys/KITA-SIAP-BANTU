@@ -1,6 +1,6 @@
 # BACKUP AND RECOVERY RUNBOOK — KITA SIAP BANTU
 
-**Versi Dokumen:** Phase 2B (2026-12-05)
+**Versi Dokumen:** Post-Phase D1 Reconciliation (2026-12-14)
 
 ---
 
@@ -8,9 +8,9 @@
 
 | Jenis Cadangan | Lokasi & Format | Jadwal / Pemicu | Retensi & Izin File |
 | :--- | :--- | :--- | :--- |
-| **Daily Auto-Backup JSON / Terenkripsi** | `<KSB_DATA_DIR>/backups/ksb-auto-backup-YYYY-MM-DD.json.enc` *(bila `KSB_BACKUP_ENCRYPTION_KEY` min. 16 char aktif)* atau `.json` | Otomatis saat startup server + setiap 6 jam + manual via `POST /api/admin/backup/run` | 14 hari terakhir; folder `0o700`, atomic temp-file -> `chmod 0o600` -> `renameSync`; bila key aktif, dienkripsi **AES-256-GCM** (`ksb-backup-enc-v1`) tanpa menulis plaintext ke disk |
-| **Export Backup Manual JSON / Terenkripsi** | Unduhan HTTP via `GET /api/admin/backup/export` (`?encrypted=1` untuk format `.json.enc`) | Diminta admin dari Dashboard/Settings | Format `version: 4`, bebas dari `techPortalToken` & rahasia server (`DB-02`); `POST /api/admin/backup/import` mendukung dekripsi otomatis envelope `.json.enc` |
-| **Pre-Restore SQLite Snapshot** | `<KSB_DATA_DIR>/backups/ksb-pre-restore-<timestamp>-<hex>.sqlite` | Otomatis sebelum setiap eksekusi `importBackupTx()` (`POST /api/admin/backup/import`) | Snapshot biner `VACUUM INTO`, diverifikasi langsung dengan `PRAGMA integrity_check === 'ok'`, izin `0o600` |
+| **Daily Auto-Backup JSON / Terenkripsi** | `<KSB_DATA_DIR>/backups/ksb-auto-backup-YYYY-MM-DD.json.enc` *(bila `KSB_BACKUP_ENCRYPTION_KEY` min. 16 char aktif)* atau `.json` | Otomatis saat startup server + setiap 6 jam + manual via `POST /api/admin/backup/run` | Default **30 hari** (`DEFAULT_BACKUP_RETENTION_DAYS = 30`; dapat diatur via `app_settings.backup_retention_days` dalam rentang `7–365` hari); folder `0o700`, atomic temp-file -> `chmod 0o600` -> `renameSync`; bila key aktif, dienkripsi **AES-256-GCM** (`ksb-backup-enc-v1`) tanpa menulis plaintext ke disk |
+| **Export Backup Manual JSON / Terenkripsi** | Unduhan HTTP via `GET /api/admin/backup/export` (`?encrypted=1` untuk format `.json.enc`) | Diminta admin dari Dashboard/Settings | Format JSON `version: 4` (bebas `techPortalToken` & rahasia server, `DB-02`); `POST /api/admin/backup/import` mendukung dekripsi otomatis envelope `ksb-backup-enc-v1` (`.json.enc`) |
+| **Pre-Restore SQLite Snapshot** | `<KSB_DATA_DIR>/backups/ksb-pre-restore-<timestamp>-<hex>.sqlite` | Otomatis sebelum setiap eksekusi `importBackupTx()` (`POST /api/admin/backup/import`) | Default **7 hari** (`DEFAULT_PRE_RESTORE_RETENTION_DAYS = 7`; rentang `app_settings` `1–90` hari); snapshot biner `VACUUM INTO`, diverifikasi langsung dengan `PRAGMA integrity_check === 'ok'`, izin `0o600` |
 
 ---
 
@@ -42,5 +42,6 @@ Jika terjadi kesalahan restore:
 
 ## 5. Status Keamanan Backup (`SEC-10`) & Hambatan Off-Site (`GAP-06`)
 
-- **`SEC-10` (`PARTIALLY VERIFIED`):** Enkripsi lokal **AES-256-GCM** (`scrypt` + IV acak 12-byte + authTag 16-byte + AAD) sudah diimplementasikan dan teruji untuk backup harian maupun ekspor/impor terenkripsi bila `KSB_BACKUP_ENCRYPTION_KEY` dipasang. Namun snapshot biner pra-restore (`.sqlite`), fallback tanpa env key, dan manajemen rotasi kunci OS/KMS tetap bergantung pada enkripsi disk volume & Secret Manager infrastruktur produksi.
-- **`GAP-06` (`BLOCKED`):** Replikasi otomatis ke **off-site Cloud Object Storage (GCS/S3) dan Cloud KMS** berstatus **BLOCKED** karena kredensial cloud bucket, IAM service account storage, dan KMS key ring belum tersedia di lingkungan saat ini (konfigurasi cloud tidak dikarang).
+- **Format Implementasi Aktif (`ksb-backup-enc-v1`):** Enkripsi lokal **AES-256-GCM** (`scryptSync` + IV acak 12-byte + authTag 16-byte + AAD) sudah aktif dan teruji untuk backup harian maupun ekspor/impor terenkripsi bila `KSB_BACKUP_ENCRYPTION_KEY` dipasang.
+- **Status Rancangan v2 (`ksb-backup-enc-v2` / `ksb-sqlite-enc-v2` / `KSB_BACKUP_ENCRYPTION_KEYS`):** Desain rotasi keyring multi-key dan enkripsi biner snapshot pre-restore tercatat sebagai spesifikasi rancangan di `docs/ENGINEERING_HISTORY.md` (Checkpoint 3 / Phase D); **belum diimplementasikan di runtime `server/db/backup.ts`** (kecuali redaksi nama kunci env `KSB_BACKUP_ENCRYPTION_KEYS` pada `server/security/redaction.ts`).
+- **`GAP-06` (`BLOCKED`):** Replikasi otomatis ke **off-site Cloud Object Storage (GCS) dan Cloud KMS** (`uploadDailyBackupOffSite`) masih berstatus **`BLOCKED`** karena kredensial cloud bucket, SDK `@google-cloud/storage`, IAM service account, dan KMS key ring belum tersedia di lingkungan saat ini.

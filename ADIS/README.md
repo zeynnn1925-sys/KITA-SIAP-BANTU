@@ -8,7 +8,7 @@ ADIS is a modular starter system for data management, analytics, engineering, fi
 - `MASTER_SKILL.md`: role, workflow, quality, and safety contract.
 - `skills/`: modular Agent Skills in the portable `SKILL.md` format.
 - `formula-library/`: documented formulas and definitions.
-- `engine/`: deterministic Python processing, profiling, validation, and reporting utilities.
+- `src/`: deterministic Python processing, profiling, validation, and reporting utilities.
 - `tests/`: automated tests.
 - `templates/`: sample datasets and report specification.
 - `prompts/`: Gemini Web and AI Studio prompts.

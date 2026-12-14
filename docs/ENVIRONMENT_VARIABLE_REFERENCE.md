@@ -1,27 +1,27 @@
 # ENVIRONMENT VARIABLE REFERENCE — KITA SIAP BANTU
 
-Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit read-only source code aktual** sebelum melanjutkan ke Stage C. Tidak ada asumsi yang digunakan; seluruh lokasi baris, aturan validasi, default, dan perilaku *fail-closed* merujuk langsung pada kode sumber di repositori ini.
+Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit source code aktual** (direkonsiliasi pasca-Phase B, C, dan D1 pada 2026-12-14). Seluruh lokasi modul, aturan validasi, default, dan perilaku *fail-closed* merujuk langsung pada kode sumber di repositori ini.
 
 ---
 
-## Ringkasan 14 Environment Variables yang Diaudit
+## Ringkasan 14 Environment Variables Utama yang Diaudit
 
 | # | Variable | Digunakan di Runtime Saat Ini? | Wajib / Opsional | Klasifikasi | Status Kesiapan |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | `TZ` | Ya (OS / Node.js / Container) | Opsional (direkomendasikan) | Public Config | Ready for development |
-| 2 | `KSB_REQUEST_LOG_LEVEL` | Ya (`server/security/logger.ts`) | Opsional | Public Config | Ready for development |
+| 2 | `KSB_REQUEST_LOG_LEVEL` | Ya (`server/security/logger.ts`, `startupConfig.ts`) | Opsional (`'info'`\|`'warn'`\|`'error'`\|`'silent'`; **fail-closed di Prod**) | Public Config | Ready for development |
 | 3 | `KSB_BACKUP_ENCRYPTION_KEY` | Ya (`server/db/backup.ts`, `startupConfig.ts`) | Opsional (Dev) / Direkomendasikan (Prod; wajib `>=16` char bila diisi) | **SECRET** | Requires configuration (Secret Manager di Prod) |
 | 4 | `VITE_GOOGLE_OAUTH_CLIENT_ID` | Ya (`src/lib/googleAuth.ts`) | Opsional (fallback ke `firebase-applet-config.json`) | Public Config | Ready for development / Requires configuration bila override |
 | 5 | `KSB_ENABLE_PHASE4_MIGRATIONS` | Ya (`server/db/database.ts`) | Opsional (`"0"` Dev, `"1"` Dedicated/Prod DB) | Public Config | Ready for development / Requires configuration di Prod |
-| 6 | `KSB_STORAGE_PROVIDER` | Ya (`server/storage/storageProvider.ts`) | Opsional (default `"local"`) | Public Config | `"local"` Ready; `"gcs"` **BLOCKED** (Phase 4 SDK & GCP) |
+| 6 | `KSB_STORAGE_PROVIDER` | Ya (`server/storage/storageProvider.ts`, `startupConfig.ts`) | Opsional (default `"local"`; **fail-closed di Prod** untuk nilai invalid) | Public Config | `"local"` Ready; `"gcs"` **BLOCKED** (Phase 4 SDK & GCP) |
 | 7 | `KSB_GCS_MEDIA_BUCKET` | Ya (dibaca constructor, adapter **BLOCKED**) | Opsional (wajib jika `"gcs"` aktif nanti) | Public Config | Requires Google Cloud provisioning (+ aktivasi SDK) |
 | 8 | `KSB_OFFSITE_BACKUP_BUCKET` | Ya (status & upload check, adapter **BLOCKED**) | Opsional (wajib untuk off-site DR) | Public Config | Requires Google Cloud provisioning (+ aktivasi SDK) |
 | 9 | `KSB_BACKUP_KMS_KEY` | Ya (status & upload check, adapter **BLOCKED**) | Opsional (wajib bersama off-site bucket) | Public Resource ID | Requires Google Cloud provisioning (+ aktivasi SDK) |
-| 10 | `DATABASE_URL` | **Belum** dibaca kode `.ts` (hanya template & docs) | Belum aktif di runtime SQLite; wajib saat cutover PostgreSQL | **SECRET** (URI kredensial DB) | Requires Google Cloud provisioning (+ Jalur A Fase 1–3) |
-| 11 | `BETTER_AUTH_SECRET` | Ya (`server/auth/betterAuth.ts`, `server.ts`) | Wajib di Prod (kecuali `KSB_SESSION_SECRET >= 32` char terisi) | **SECRET** | Requires configuration (Secret Manager di Prod) |
-| 12 | `BETTER_AUTH_TRUSTED_ORIGINS` | Ya (`server/auth/betterAuth.ts`) | Opsional (direkomendasikan eksplisit di Staging/Prod) | Public Config | Requires domain configuration (Staging/Prod) |
-| 13 | `BETTER_AUTH_URL` | Ya (`server/auth/betterAuth.ts`, `server.ts`) | Opsional (Dev) / **Sangat krusial di Prod** (`https://`) | Public Config | Requires domain configuration (Staging/Prod) |
-| 14 | `BETTER_AUTH_RP_ID` | Ya (`server/auth/betterAuth.ts`) | Opsional (default hostname dari `BETTER_AUTH_URL`) | Public Config | Requires domain configuration (Passkey Prod) |
+| 10 | `DATABASE_URL` | **Belum** dibaca kode `.ts` (template & redaction only) | Belum aktif di runtime SQLite; wajib saat cutover PostgreSQL | **SECRET** (URI kredensial DB) | Requires Google Cloud provisioning (+ Jalur A Fase 1–3) |
+| 11 | `BETTER_AUTH_SECRET` | Ya (`server/auth/betterAuth.ts`, `server.ts`) | **Wajib independen di Prod** (`>= 32` char, `!== KSB_SESSION_SECRET`) | **SECRET** | Requires configuration (Secret Manager di Prod) |
+| 12 | `BETTER_AUTH_TRUSTED_ORIGINS` | Ya (`server/auth/betterAuth.ts`) | Opsional (ketat tanpa entri kosong/URL rusak) | Public Config | Requires domain configuration (Staging/Prod) |
+| 13 | `BETTER_AUTH_URL` | Ya (`server/auth/betterAuth.ts`, `server.ts`) | Opsional (Dev) / **Wajib `https://` di Prod** (`PUBLIC_APP_URL` ditolak) | Public Config | Requires domain configuration (Staging/Prod) |
+| 14 | `BETTER_AUTH_RP_ID` | Ya (`server/auth/betterAuth.ts`) | Opsional (divalidasi ketat RFC 1123, anti-IP, anti-PSL) | Public Config | Requires domain configuration (Passkey Prod) |
 
 ---
 
@@ -53,19 +53,21 @@ Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit re
 
 1. **Benar-benar digunakan?**: **Ya**.
 2. **File dan baris kode**:
-   - `server/security/logger.ts:52-56` (`logEvent`)
+   - `server/security/startupConfig.ts:25-31, 61-82, 110` (`resolveRequestLogLevelConfig`, `validateStartupEnumConfig`)
+   - `server/security/logger.ts:71-86` (`logEvent` + pengecualian kanal `security` & `critical`)
    - `.env.example:5`
-3. **Wajib atau opsional?**: **Opsional**.
-4. **Format nilai yang benar**: String lowercase (di-`trim().toLowerCase()`):
-   - Nilai yang dikenal eksplisit oleh kode: `'silent'`, `'error'`, `'warn'`, `'info'`.
-   - *Catatan*: Level `'debug'` **tidak tersedia** pada `logEvent(level: 'info' | 'warn' | 'error')`; nilai lain selain `'silent'|'error'|'warn'` diperlakukan sama seperti `'info'` (menampilkan semua log `info`, `warn`, `error`).
+3. **Wajib atau opsional?**: **Opsional** (default `'info'`).
+4. **Format nilai yang benar**: Enum string lowercase (`'info' | 'warn' | 'error' | 'silent'`).
+   - Pada `NODE_ENV=production`, nilai di luar daftar tersebut melempar error fatal saat startup (*fail-closed*).
+   - Pada non-production, nilai tak dikenal memicu `startup_config_warning` terdeduplikasi dan fallback ke `'info'`.
+   - Event dengan kanal `'security'` atau `'critical'` (`sentinel_security_alert`, `security_audit_event`, `server_startup_failed`, `daily_backup_failed`, dll.) tetap tercatat meskipun level diset `'silent'`.
 5. **Contoh nilai development**: `info`
 6. **Contoh nilai staging**: `info`
-7. **Contoh nilai production**: `info` (atau `warn` jika ingin mengurangi volume log 2xx/3xx)
-8. **Default value**: Kosong (`""`) -> mencatat `info`, `warn`, dan `error` di runtime normal; khusus saat `VITEST === 'true'` dan `KSB_REQUEST_LOG_LEVEL` kosong, log `info` ditekan (`logger.ts:56`).
+7. **Contoh nilai production**: `info` (atau `warn` untuk mengurangi volume log HTTP 2xx/3xx; event security/critical tetap tercatat)
+8. **Default value**: Kosong (`""`) -> `'info'` (selama `VITEST === 'true'` dan `KSB_REQUEST_LOG_LEVEL` kosong, log `'info'` non-security/non-critical ditekan).
 9. **Risiko jika kosong atau salah**:
-   - Jika diset `"silent"` di production: membungkam seluruh JSON log HTTP, Sentinel security alert, dan Better Auth warn/error sehingga Cloud Logging buta insiden.
-   - Jika typo (mis. `"warning"` atau `"err"`): tidak cocok dengan cabang `'warn'`/`'error'` dan diam-diam jatuh ke mode penuh (`info`+`warn`+`error`).
+   - Typo saat `NODE_ENV=production` -> startup ditolak *fail-closed* (`validateStartupEnumConfig(true)`).
+   - Diset `'silent'` di production -> menekan log HTTP request & lifecycle biasa, namun event `security` dan `critical` tetap masuk ke stdout/stderr.
 10. **Secret atau public configuration?**: **Public configuration**.
 
 ---
@@ -140,20 +142,21 @@ Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit re
 
 ### 6. `KSB_STORAGE_PROVIDER`
 
-1. **Benar-benar digunakan?**: **Ya**. Menentukan provider media order (upload bukti/foto) di `resolveActiveStorageProvider()`.
+1. **Benar-benar digunakan?**: **Ya**. Menentukan provider media order (upload bukti/foto) via `resolveStorageProviderMode()` / `resolveActiveStorageProvider()`.
 2. **File dan baris kode**:
-   - `server/storage/storageProvider.ts:563-571` (`resolveActiveStorageProvider`)
+   - `server/security/startupConfig.ts:33-34, 84-112` (`resolveStorageProviderMode`, `validateStartupEnumConfig`)
+   - `server/storage/storageProvider.ts:568` (`resolveActiveStorageProvider`)
    - `deploy/cloudrun.service.yaml:41-42` (`value: "local"`)
    - `.env.example:66`
 3. **Wajib atau opsional?**: **Opsional** (default `"local"`).
-4. **Format nilai yang benar**: Enum string lowercase (di-`trim().toLowerCase()`): `"local"` atau `"gcs"`. Nilai lain apa pun diam-diam jatuh kembali ke `"local"` (`LocalStorageProvider` di `<KSB_DATA_DIR>/media`).
+4. **Format nilai yang benar**: Enum string lowercase (`"local"` atau `"gcs"`). Pada `NODE_ENV=production`, nilai di luar keduanya melempar error fatal saat startup (*fail-closed*). Pada non-production, nilai invalid memicu warning terdeduplikasi lalu fallback ke `"local"`.
 5. **Contoh nilai development**: `"local"`
 6. **Contoh nilai staging**: `"local"` (saat ini; `"gcs"` belum aktif di SDK runtime)
 7. **Contoh nilai production**: `"local"` (selama masih menggunakan volume persisten `/mnt/ksb-data` dan sebelum SDK GCS Phase 4 diaktifkan)
 8. **Default value**: `"local"`.
 9. **Risiko jika kosong atau salah**:
-   - **Jika diset `"gcs"` pada codebase saat ini**: `GoogleCloudStorageProvider.assertConfigured()` (`storageProvider.ts:367-376`) **selalu melempar `CloudStorageUnconfiguredError` (`BLOCKED`)**, membuat seluruh upload/baca/hapus media order gagal *fail-closed* karena SDK `@google-cloud/storage` belum diintegrasikan pada codebase.
-   - Jika diset nilai salah (mis. `"s3"` atau `"gcp"`): diam-diam jatuh ke `"local"` tanpa error startup.
+   - **Jika diset `"gcs"` pada codebase saat ini**: `GoogleCloudStorageProvider.assertConfigured()` selalu melempar `CloudStorageUnconfiguredError` (`BLOCKED`), membuat upload/baca/hapus media order gagal *fail-closed* karena `@google-cloud/storage` belum diintegrasikan.
+   - **Jika diset nilai tak dikenal di production**: server gagal start (*fail-closed* dari `validateStartupEnumConfig(true)`).
 10. **Secret atau public configuration?**: **Public configuration**.
 
 ---
@@ -234,7 +237,7 @@ Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit re
 8. **Default value**: `""` (runtime saat ini mengabaikannya dan membuka `<KSB_DATA_DIR>/ksb_ops.sqlite`).
 9. **Risiko jika kosong atau salah**:
    - **Saat ini (SQLite)**: Tidak ada risiko runtime; mengisi `DATABASE_URL` sekarang **tidak** mengalihkan database ke PostgreSQL dan tetap memicu `deploy/cloudrun.service.yaml` gagal deploy apabila secret `ksb-cloudsql-database-url` direferensikan sebelum dibuat di Secret Manager.
-   - **Setelah cutover Postgres**: Nilai kosong/salah menyebabkan kegagalan koneksi DB saat startup (`/api/ready` gagal). Juga berisiko kebocoran kredensial jika string koneksi dicetak ke log tanpa redaksi (saat ini pola URI `postgresql://user:pass@` sudah disanitasi oleh `server/sentinel/sanitizer.ts:15-18`).
+   - **Setelah cutover Postgres**: Nilai kosong/salah menyebabkan kegagalan koneksi DB saat startup (`/api/ready` gagal). Juga berisiko kebocoran kredensial jika string koneksi dicetak ke log tanpa redaksi (saat ini pola URI DB dan key `DATABASE_URL` disanitasi oleh `server/security/redaction.ts`).
 10. **Secret atau public configuration?**: **SECRET** (memuat username & password koneksi database; wajib disimpan di Secret Manager).
 
 ---
@@ -243,23 +246,22 @@ Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit re
 
 1. **Benar-benar digunakan?**: **Ya**, untuk penandatanganan sesi, token verifikasi, dan enkripsi simetris rahasia 2FA/OAuth pada `better-auth` (`Stage B`).
 2. **File dan baris kode**:
-   - `server.ts:227-235` -> `validateBetterAuthSecurityConfig`
-   - `server/auth/betterAuth.ts:54-96` (`resolveBetterAuthSecret`)
-   - `server/auth/betterAuth.ts:98-116` (`validateBetterAuthSecurityConfig`)
-   - `server/auth/betterAuth.ts:208, 218` (`createBetterAuthConfig`)
-   - `.github/workflows/docker-ci.yml:70`
-   - `.env.example:80-82`
+   - `server.ts:231-238` -> `validateBetterAuthSecurityConfig`
+   - `server/auth/betterAuth.ts:331-365` (`resolveBetterAuthSecret`)
+   - `server/auth/betterAuth.ts:500-521` (`validateBetterAuthSecurityConfig`)
+   - `server/security/redaction.ts:12-13` (redaksi `BETTER_AUTH_SECRET` & `BETTER_AUTH_SECRETS`)
+   - `.github/workflows/docker-ci.yml:70`, `.env.example:80-82`
 3. **Wajib atau opsional?**:
-   - **Development / Test**: Opsional (jika kosong dan `KSB_SESSION_SECRET` juga kosong, menghasilkan kunci acak in-memory per proses `ephemeralDevAuthSecret`).
-   - **Production (`NODE_ENV=production`)**: **Wajib minimal 32 karakter**, ATAU boleh dikosongkan **hanya jika** `KSB_SESSION_SECRET` diisi minimal 32 karakter (membentuk kunci deterministik melalui `HMAC-SHA256(KSB_SESSION_SECRET, 'ksb-better-auth-secret-v1')`). Jika `BETTER_AUTH_SECRET` diisi namun panjangnya `1..31` karakter di production, aplikasi **selalu gagal startup (fail-fast)** meskipun `KSB_SESSION_SECRET` valid.
+   - **Development / Test**: Opsional (bila diisi minimal `16` karakter; bila kosong menggunakan `ephemeralDevAuthSecret` acak in-memory per proses).
+   - **Production (`NODE_ENV=production`)**: **Wajib secara independen minimal 32 karakter**, dan **dilarang sama** dengan `KSB_SESSION_SECRET`. Derivasi fallback dari `KSB_SESSION_SECRET` sudah dihapus demi isolasi kriptografi.
 4. **Format nilai yang benar**: String UTF-8 / hex / base64url acak minimal **32 karakter** (disarankan >= 48–64 karakter dari `openssl rand -hex 32`), tanpa spasi tepi.
-5. **Contoh nilai development**: `<DEV_LOCAL_SECRET_MIN_32_CHARS>` (atau kosong agar pakai fallback dev)
+5. **Contoh nilai development**: `<DEV_LOCAL_SECRET_MIN_16_TO_32_CHARS>` (atau kosong agar pakai fallback dev in-memory)
 6. **Contoh nilai staging**: `<SECRET_MANAGER:ksb-staging-better-auth-secret (min 32 char random)>`
-7. **Contoh nilai production**: `<SECRET_MANAGER:ksb-prod-better-auth-secret (min 32 char random)>` (disarankan terpisah dari `KSB_SESSION_SECRET` untuk isolasi domain kriptografi)
-8. **Default value**: Tidak ada nilai statis! Dev fallback ke HMAC(`KSB_SESSION_SECRET`) lalu `crypto.randomBytes(32).toString('hex')` in-memory; **Production tidak memiliki fallback default sama sekali** (gagal fatal jika keduanya kosong).
+7. **Contoh nilai production**: `<SECRET_MANAGER:ksb-prod-better-auth-secret (min 32 char random, berbeda dari KSB_SESSION_SECRET)>`
+8. **Default value**: Tidak ada nilai statis! Dev fallback ke `crypto.randomBytes(32).toString('hex')` in-memory; **Production tidak memiliki fallback default sama sekali** (gagal fatal jika kosong, `< 32` karakter, atau identik dengan `KSB_SESSION_SECRET`).
 9. **Risiko jika kosong atau salah**:
-   - Kosong bersama `KSB_SESSION_SECRET` atau `< 32` char di production -> proses server crash fail-fast saat startup (`throw new Error`).
-   - Kosong di dev (tanpa `KSB_SESSION_SECRET`) -> cookie sesi `ksb_ba` dan rahasia `ba_two_factor` terenkripsi tidak bertahan saat restart server.
+   - Kosong, `< 32` karakter, atau sama dengan `KSB_SESSION_SECRET` di production -> proses server gagal startup *fail-fast* (`throw new Error`).
+   - Kosong di dev -> cookie sesi `ksb_ba` dan rahasia `ba_two_factor` terenkripsi tidak bertahan saat restart server.
    - Berubah setelah `ba_two_factor` berisi data -> secret TOTP terenkripsi lama gagal didekripsi (`symmetricDecrypt`).
 10. **Secret atau public configuration?**: **SECRET** (kritis; tidak boleh muncul di `VITE_*`, Git, maupun log).
 
@@ -269,18 +271,18 @@ Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit re
 
 1. **Benar-benar digunakan?**: **Ya**, mengonfigurasi whitelist origin Better Auth (`trustedOrigins`) dan diekstrak menjadi daftar origin eksak untuk verifikasi WebAuthn/Passkey (`passkeyOrigins`, menyaring wildcard `*`).
 2. **File dan baris kode**:
-   - `server/auth/betterAuth.ts:149-184` (`resolveBetterAuthTrustedOrigins`, `resolveBetterAuthExactOrigins`)
-   - `server/auth/betterAuth.ts:209-212, 221, 424`
+   - `server/auth/betterAuth.ts:418-470` (`resolveBetterAuthTrustedOrigins`, `resolveBetterAuthExactOrigins`)
+   - `server/auth/betterAuth.ts:524-548` (`validateBetterAuthSecurityConfig`)
    - `.env.example:84`
 3. **Wajib atau opsional?**: **Opsional** secara tipe (otomatis selalu menyertakan `BETTER_AUTH_URL`), namun **direkomendasikan eksplisit di Staging/Production** jika ada beberapa hostname/origin akses admin yang sah.
-4. **Format nilai yang benar**: Daftar origin dipisahkan koma (`,`), setiap item berformat `http://host[:port]` atau `https://host[:port]` (di-normalisasi via `new URL(part).origin`, tanpa path/trailing slash). Di non-prod, wildcard `http://localhost:*` & `http://127.0.0.1:*` ditambah otomatis untuk `trustedOrigins` Better Auth (tetapi **dibuang** dari `passkey.origin` oleh `resolveBetterAuthExactOrigins`).
-5. **Contoh nilai development**: `""` (otomatis sudah mencakup `localhost:3000`, `127.0.0.1:3000`, dan AI Studio dev/shared origins saat `!isProd`)
+4. **Format nilai yang benar**: Daftar origin valid dipisahkan koma (`,`), setiap item berformat `http(s)://host[:port]` via `parseStrictOriginUrl()` (tanpa trailing slash/path/query). Entri kosong di antara koma atau sintaks URL tidak valid langsung melempar Error (`fail-fast`). Di production, skema wajib `https:` dan domain lokal/privat ditolak. Di non-prod, `localhost`/`127.0.0.1` dan AI Studio origin ditambahkan otomatis.
+5. **Contoh nilai development**: `""` (otomatis mencakup `localhost:3000`, `127.0.0.1:3000`, dan AI Studio dev/shared origins saat `!isProd`)
 6. **Contoh nilai staging**: `https://staging-admin.kitasiapbantu.id`
-7. **Contoh nilai production**: `https://admin.kitasiapbantu.id` (atau daftar koma jika ada beberapa origin resmi: `https://admin.kitasiapbantu.id,https://ops.kitasiapbantu.id`)
-8. **Default value**: Hasil dari `[resolveBetterAuthBaseUrl(isProd)]` di production; di non-prod ditambah `http://localhost:3000`, `http://127.0.0.1:3000`, AI Studio origins, dan wildcard localhost.
+7. **Contoh nilai production**: `https://admin.kitasiapbantu.id` (atau daftar koma: `https://admin.kitasiapbantu.id,https://ops.kitasiapbantu.id`)
+8. **Default value**: `[resolveBetterAuthBaseUrl(isProd)]` di production; di non-prod ditambah `http://localhost:3000`, `http://127.0.0.1:3000`, AI Studio origins, dan wildcard localhost.
 9. **Risiko jika kosong atau salah**:
-   - Jika origin yang dipakai admin di browser (mis. domain khusus atau URL Cloud Run) tidak cocok dengan `BETTER_AUTH_URL` maupun `BETTER_AUTH_TRUSTED_ORIGINS`, Better Auth menolak request mutasi (`403` invalid origin) dan upacara Passkey gagal pada pemeriksaan `expectedOrigin`.
-   - Entry dengan sintaks URL rusak diam-diam diabaikan oleh `normalizeOrigin()` (`betterAuth.ts:33-45`).
+   - Jika berisi koma berlebih (`a,,b`), URL cacat, atau domain non-HTTPS/lokal di production -> startup gagal *fail-fast*.
+   - Jika origin akses browser admin tidak tercakup -> Better Auth menolak mutasi (`403` invalid origin) dan upacara Passkey gagal.
 10. **Secret atau public configuration?**: **Public configuration**.
 
 ---
@@ -289,24 +291,20 @@ Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit re
 
 1. **Benar-benar digunakan?**: **Ya**, menentukan `baseURL` kanonik Better Auth, asal default `trustedOrigins`, serta sumber penurunan default `BETTER_AUTH_RP_ID`.
 2. **File dan baris kode**:
-   - `server.ts:233` -> `validateBetterAuthSecurityConfig`
-   - `server/auth/betterAuth.ts:118-132` (`validateBetterAuthSecurityConfig`)
-   - `server/auth/betterAuth.ts:135-147` (`resolveBetterAuthBaseUrl`)
-   - `server/auth/betterAuth.ts:207, 219`
-   - `.github/workflows/docker-ci.yml:71`
-   - `.env.example:83`
+   - `server.ts:235` -> `validateBetterAuthSecurityConfig`
+   - `server/auth/betterAuth.ts:367-416` (`resolveBetterAuthBaseUrl`)
+   - `server/auth/betterAuth.ts:523` (`validateBetterAuthSecurityConfig`)
+   - `.github/workflows/docker-ci.yml:71`, `.env.example:83`
 3. **Wajib atau opsional?**:
-   - **Development**: Opsional (default `http://localhost:${PORT}`, atau `PUBLIC_APP_URL`, atau `AI_STUDIO_DEV_ORIGIN` bila `KSB_USE_AI_STUDIO_ORIGIN=1`).
-   - **Production (`NODE_ENV=production`)**: Secara teknis opsional dalam kode (`if (rawUrl)`), **tetapi secara fungsional wajib** diisi origin HTTPS produksi agar tidak fallback ke `http://localhost:8080`.
-4. **Format nilai yang benar**: Origin URL valid `https://<HOST>` di production (`http://` hanya diizinkan oleh validator untuk `localhost` atau `127.0.0.1` pada `betterAuth.ts:125-131`). Path/query diabaikan oleh `normalizeOrigin()` sehingga hanya skema+host+port yang diambil; basePath selalu `/api/auth`.
+   - **Development**: Opsional (default `http://localhost:${PORT}`, atau `AI_STUDIO_DEV_ORIGIN` bila `KSB_USE_AI_STUDIO_ORIGIN=1`). Jika `PUBLIC_APP_URL` terpasang di non-prod, memicu log peringatan `deprecated_public_app_url`.
+   - **Production (`NODE_ENV=production`)**: **WAJIB eksplisit** menggunakan origin HTTPS publik yang valid. Variabel `PUBLIC_APP_URL` ditolak keras di production.
+4. **Format nilai yang benar**: Origin URL valid `https://<HOST>[:PORT]` di production (`parseStrictOriginUrl` dengan `requireHttps: true` dan `forbidLocalOrPrivate: true`). BasePath endpoint selalu `/api/auth`.
 5. **Contoh nilai development**: `http://localhost:3000` (atau `""`)
-6. **Contoh nilai staging**: `https://staging-admin.kitasiapbantu.id` (atau URL layanan Cloud Run staging `https://<CLOUD_RUN_STAGING_HOST>`)
+6. **Contoh nilai staging**: `https://staging-admin.kitasiapbantu.id`
 7. **Contoh nilai production**: `https://admin.kitasiapbantu.id`
-8. **Default value**: Dicek berurutan (`betterAuth.ts:136-146`): `BETTER_AUTH_URL` -> `PUBLIC_APP_URL` *(catatan: `.env.example` memakai `PUBLIC_BASE_URL`, bukan `PUBLIC_APP_URL`)* -> (`!isProd && KSB_USE_AI_STUDIO_ORIGIN === '1'` -> AI Studio dev origin) -> `http://localhost:${PORT || 3000}`.
+8. **Default value**: `http://localhost:${PORT || 3000}` di non-prod; **tidak ada fallback di production** (kosong -> startup crash).
 9. **Risiko jika kosong atau salah**:
-   - Kosong di production (dan `PUBLIC_APP_URL` kosong) -> `baseURL` menjadi `http://localhost:8080` sehingga callback/origin check dan fallback `rpID` menjadi `localhost` (merusak Passkey di browser produksi).
-   - Diisi `http://` untuk domain non-localhost saat `NODE_ENV=production` -> startup crash fail-fast (`BETTER_AUTH_URL wajib menggunakan HTTPS`).
-   - Format URL tidak valid (tanpa `http://`/`https://`) saat `NODE_ENV=production` -> startup crash fail-fast (`Konfigurasi BETTER_AUTH_URL tidak valid`).
+   - Kosong, non-HTTPS, lokal/privat, atau masih memakai `PUBLIC_APP_URL` saat `NODE_ENV=production` -> startup crash fail-fast.
 10. **Secret atau public configuration?**: **Public configuration**.
 
 ---
@@ -315,18 +313,29 @@ Dokumen ini merupakan referensi konfigurasi terverifikasi berdasarkan **audit re
 
 1. **Benar-benar digunakan?**: **Ya**, menjadi `rpID` pada konfigurasi plugin WebAuthn `@better-auth/passkey`.
 2. **File dan baris kode**:
-   - `server/auth/betterAuth.ts:186-194` (`resolvePasskeyRpId`)
-   - `server/auth/betterAuth.ts:213, 422` (`createBetterAuthConfig`)
+   - `server/auth/betterAuth.ts:232-320` (`validatePasskeyRpIdCandidate`)
+   - `server/auth/betterAuth.ts:472-498` (`resolvePasskeyRpId`)
+   - `server/auth/betterAuth.ts:550-556` (`validateBetterAuthSecurityConfig`)
    - `.env.example:85`
-3. **Wajib atau opsional?**: **Opsional** (direkomendasikan eksplisit pada Staging/Production bila ingin menstabilkan Passkey pada root/registrable domain tertentu).
-4. **Format nilai yang benar**: Hostname / domain murni **tanpa protokol (`https://`), tanpa port (`:3000`), dan tanpa path** (sesuai spesifikasi WebAuthn RP ID, mis. `kitasiapbantu.id`, `admin.kitasiapbantu.id`, atau `localhost`).
+3. **Wajib atau opsional?**: **Opsional** (default diambil dari `new URL(baseURL).hostname`; direkomendasikan eksplisit pada Staging/Production bila memakai registrable domain untuk berbagi Passkey antar subdomain).
+4. **Format nilai yang benar**: Hostname domain RFC 1123 murni tanpa skema, port, path, maupun wildcard.
+   - `validatePasskeyRpIdCandidate()` menolak keras: alamat IP, wildcard `*`, public suffix (`co.id`, `run.app`, `<region>.run.app`), hostname single-label atau host lokal/internal di production, serta ketidakcocokan dengan host `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS`.
 5. **Contoh nilai development**: `localhost` (atau `""` sehingga turun dari `http://localhost:3000` -> `localhost`)
-6. **Contoh nilai staging**: `staging-admin.kitasiapbantu.id` (atau domain efektif staging; jika masih URL `*.run.app`, harus sama persis dengan hostname `run.app` service tersebut karena `run.app` berada di Public Suffix List)
-7. **Contoh nilai production**: `kitasiapbantu.id` (bila ingin Passkey berlaku lintas subdomain seperti `admin.kitasiapbantu.id`) atau `admin.kitasiapbantu.id`
-8. **Default value**: `new URL(baseURL).hostname || 'localhost'`.
+6. **Contoh nilai staging**: `staging-admin.kitasiapbantu.id`
+7. **Contoh nilai production**: `kitasiapbantu.id` (jika Passkey dipakai lintas subdomain `admin.kitasiapbantu.id`) atau `admin.kitasiapbantu.id`
+8. **Default value**: `new URL(baseURL).hostname`.
 9. **Risiko jika kosong atau salah**:
-   - Jika berisi protokol (`https://...`) atau port (`:3000`): kode `resolvePasskeyRpId()` saat ini hanya melakukan `.trim()` tanpa validasi tambahan, sehingga WebAuthn di browser dan verifikasi `verifyRegistrationResponse` / `verifyAuthenticationResponse` akan gagal (`SecurityError` / `Invalid RP ID`).
-   - Jika `BETTER_AUTH_RP_ID` tidak cocok (bukan domain/suffix sah) dari origin browser -> browser menolak pembuatan & pemakaian Passkey.
-   - Jika diubah setelah admin mendaftarkan Passkey -> seluruh Passkey lama gagal verifikasi karena `rpIdHash` terikat pada RP ID lama.
-   - *Catatan Cloud Run*: `*.run.app` dan `*.asia-southeast1.run.app` masuk daftar Public Suffix List (PSL), sehingga `BETTER_AUTH_RP_ID` tidak boleh diset `run.app`; harus memakai hostname penuh service atau domain kustom milik sendiri.
+   - Format tidak valid / PSL / tidak cocok origin -> startup crash fail-fast sejak server start.
+   - Mengubah `BETTER_AUTH_RP_ID` setelah admin mendaftarkan Passkey -> seluruh Passkey eksisting gagal verifikasi (`rpIdHash` terikat pada RP ID lama).
 10. **Secret atau public configuration?**: **Public configuration**.
+
+---
+
+## Inventaris Variabel Environment Lain di Repositori
+
+Selain 14 variabel prioritas Review Stage C di atas, codebase aktual (`server.ts`, `server/**`, `src/**`) membaca variabel runtime & deployment berikut (rincian historis audit 45 variabel tersedia di `docs/ENGINEERING_HISTORY.md`):
+
+- **Runtime & Jaringan**: `NODE_ENV`, `PORT`, `KSB_TRUST_PROXY`, `KSB_DISABLE_AUTOSTART`, `KSB_USE_AI_STUDIO_ORIGIN`, `DISABLE_HMR`, `VITEST`, `PUBLIC_BASE_URL`, `PUBLIC_APP_URL` *(deprecated/forbidden in prod)*, `KSB_EMBED_ALLOWED_ORIGINS`, `KSB_DATA_DIR`, `APP_URL` *(template `.env.example` / CI)*.
+- **Admin Auth, Webhook & Keamanan**: `KSB_SESSION_SECRET`, `KSB_ADMIN_PASSCODE`, `KSB_ADMIN_BOOTSTRAP_TOKEN`, `KSB_REQUIRE_BOOTSTRAP_TOKEN`, `KSB_WEBHOOK_SECRET`, `KSB_BACKUP_ENCRYPTION_KEYS` *(Phase D1 redaction-only; keyring parser belum aktif di `backup.ts`)*.
+- **Google Integrations & GCS**: `GOOGLE_SERVICE_ACCOUNT_JSON`, `KSB_SHEETS_SPREADSHEET_ID`, `KSB_SHEETS_TAB_NAME`, `KSB_GCS_CREDENTIALS_JSON`, `GOOGLE_APPLICATION_CREDENTIALS`, `GEMINI_API_KEY`.
+- **Sentinel Telemetry & Notifikasi**: `KSB_SENTINEL_KILL_SWITCH`, `KSB_SENTINEL_EXTERNAL_ALERTS_APPROVED`, `KSB_SENTINEL_TELEGRAM_BOT_TOKEN`, `KSB_SENTINEL_TELEGRAM_CHAT_ID`, `KSB_SENTINEL_WEBHOOK_URL`, `KSB_SENTINEL_EMAIL_RELAY_URL`.
